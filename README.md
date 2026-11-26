@@ -61,7 +61,7 @@ balancing, and a batch size of four:
 
 ```bash
 python -m nichefinder \
-  --models agpmil \
+  --models mean \
   --encoder efficientnet \
   -e scar.xlsx \
   --depth-loss-weight 0.1 \
@@ -81,52 +81,7 @@ The default class target is pre-/post-operation timepoint. The optional
 millimetres: post-operation exams are negative only when niche depth is finite
 and at or below the threshold. Exams with missing, non-numeric, non-finite, or
 above-threshold post-operation depth are excluded; pre-operation examinations
-are positive. `--classify-by-depth-and-timepoint` additionally trains an
-auxiliary timepoint target. Use the data loader's reported class counts and
-target description to confirm that the selected mode matches the intended
-experiment.
-
-To filter post-operation exams using a binary niche-presence variable from the
-`Complete_final` worksheet, pass `--classify-by-excel-column "Column name"`.
-Pre-operation exams stay positive (`1`). By default, for post-operation exams a column value
-of `0` keeps the exam as negative (`0`), while `1` means the niche remains and
-excludes the exam. Numeric text is also accepted. This filter never changes a
-pre-operation label or excludes a pre-operation exam based on the column value.
-
-Use `--excel-filter-missing strict` (the default) to exclude post-operation exams
-with missing/NA column values. For less strict filtering, use
-`--excel-filter-missing depth-threshold`: missing values fall back to the
-post-operation depth, keeping the exam as negative only when its depth is finite
-and at or below `--depth-classification-threshold` (default `2.0` mm). Missing or
-non-finite depth is excluded too. In these two modes, explicit `0`/`1` values take
-precedence over depth. For example:
-
-```bash
-python -m nichefinder -e scar.xlsx \
-  --classify-by-excel-column "Niche still present" \
-  --excel-filter-missing depth-threshold \
-  --depth-classification-threshold 2.0
-```
-
-Use `--excel-filter-missing depth-threshold-required` to always decide by depth
-while requiring a non-missing Excel value. For post-operation exams, either `0`
-or `1` satisfies the Excel requirement; keep the exam as negative only when its
-depth is finite and at or below `--depth-classification-threshold`. Missing/NA
-Excel values are excluded even when depth is low. Pre-operation exams stay positive.
-
-Depth supervision still uses the corresponding examination's depth. A missing
-column or non-binary value raises an error. The Excel option cannot be combined
-with either depth classification mode; the fallback uses the threshold without
-requiring those flags. Explicit healthy-data balancing options continue to add
-healthy exams as label `0`.
-
-Enable class-frequency loss weighting with `--class-weighting balanced`
-(default: `none`). Each class receives weight `N / (2 * class_count)`, calculated
-from valid training examinations in the current fold after subsampling and
-healthy-data additions. Held-out examinations do not contribute to these counts.
-For example, 20 label-0 exams and 80 label-1 exams give weights `2.5` and `0.625`.
-This weighting multiplies the existing focal-style hard-example weighting and
-sample weights; it applies to the primary binary classification loss.
+are positive.
 
 The weights are reported in the log and saved in each fold's
 `class_weighting.json`. Equal class counts produce unit weights. If either class
@@ -155,30 +110,13 @@ class weighting with ordinary BCE, also pass `--hard-sample-gamma 0`.
 | `--hard-sample-gamma FLOAT` | Focal-style hard-sample weighting for binary classification; `0` recovers BCE. |
 `--enable-diffusion-balancing`, and applies when real and synthetic bags of the same class occur within a gradient-accumulation window. |
 
-For Mean pooling, same-patient contrastive instance selection uses the signed
+For Mean-pooling, same-patient contrastive instance selection uses the signed
 leave-one-out bag-logit impact instead of learned attention weights. Models
 with learned attention continue using their attention scores.
 
 Use `python -m nichefinder --help` for the complete option list, including
-contrastive learning, domain-adversarial training, uncertainty weighting,
+contrastive learning,
 Grad-CAM output, and optional diffusion-based balancing.
-When synthetic domain-adversarial training is active, the training log also
-reports class-balanced source metrics: `train/synthetic_domain_adv_raw_loss`
-is the unweighted BCE, `train/synthetic_domain_adv_real_recall` and
-`train/synthetic_domain_adv_synthetic_recall` are the per-source correct
-classification rates, and
-`train/synthetic_domain_adv_predicted_synthetic_rate` is the fraction predicted
-synthetic. `train/synthetic_domain_adv_accuracy` is the average of the two
-recalls. Read the recalls alongside accuracy: predicting every bag as real
-also gives balanced accuracy `0.5`, but produces real recall `1.0` and
-synthetic recall `0.0`. These metrics are emitted only for accumulation windows
-containing both sources within at least one class.
-The source head operates on each valid image's encoder feature (before
-bag-level pooling); padded images are excluded, and each image inherits the
-synthetic/real label of its containing examination. Source-labeled image
-features are combined across the gradient-accumulation window before computing
-the adversarial loss, so a microbatch containing only one source can still
-contribute when another microbatch in that window contains the other source.
 
 ## Results
 
