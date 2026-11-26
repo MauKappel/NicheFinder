@@ -21,7 +21,11 @@ from torchmetrics.classification import BinaryAccuracy, BinaryF1Score, BinaryRec
 
 from .data import _set_dataset_epoch
 
-from .contrastive import _save_contrastive_pair_figure
+from .contrastive import (
+    SYNTHETIC_DOMAIN_ADV_PAYLOAD_KEY,
+    _append_synthetic_domain_adversarial_loss_from_batches,
+    _save_contrastive_pair_figure,
+)
 
 
 def _primary_model_output(output):
@@ -198,6 +202,13 @@ class AMPTrainer(Trainer):
 
         metrics: dict[str, float] = {}
         total_batches = len(dataloader)
+        wrapped_model = getattr(self.model, "model", self.model)
+        synthetic_adv_enabled = (
+            float(getattr(wrapped_model, "synthetic_domain_adversarial_weight", 0.0)) > 0.0
+        )
+        pending_losses: list[torch.Tensor] = []
+        pending_loss_values: list[float] = []
+        pending_synthetic_payloads = []
 
         for batch_idx, batch in pbar:
             batch = batch.to(self.device)
@@ -220,6 +231,9 @@ class AMPTrainer(Trainer):
                     loss_dict = {"loss": loss_dict}
                 else:
                     loss_dict = dict(loss_dict)
+                synthetic_payload = loss_dict.pop(SYNTHETIC_DOMAIN_ADV_PAYLOAD_KEY, None)
+                if is_train and synthetic_payload is not None:
+                    pending_synthetic_payloads.append(synthetic_payload)
                 if self.timepoint_loss_weight > 0.0 and "timepoint_Y" in batch:
                     timepoint_target = batch["timepoint_Y"]
                     timepoint_mask = batch.get("timepoint_mask")
@@ -294,21 +308,76 @@ class AMPTrainer(Trainer):
                         else:
                             loop_loss_dict[loss_name].update(float(loss_value))
 
-                if torch.is_tensor(loss):
-                    loop_loss_dict["loss"].update(loss.detach().item())
-                else:
-                    loop_loss_dict["loss"].update(float(loss))
-
-                if is_train:
+                if is_train and synthetic_adv_enabled:
+                    if torch.is_tensor(loss):
+                        pending_losses.append(loss)
+                        pending_loss_values.append(loss.detach().item())
+                    else:
+                        loss_tensor = torch.as_tensor(loss, device=self.device, dtype=torch.float32)
+                        pending_losses.append(loss_tensor)
+                        pending_loss_values.append(float(loss))
+                elif is_train:
                     loss_for_backward = loss / self.grad_accum_steps
                     if self._use_scaler:
                         self.grad_scaler.scale(loss_for_backward).backward()
                     else:
                         loss_for_backward.backward()
+                    if torch.is_tensor(loss):
+                        loop_loss_dict["loss"].update(loss.detach().item())
+                    else:
+                        loop_loss_dict["loss"].update(float(loss))
+                else:
+                    if torch.is_tensor(loss):
+                        loop_loss_dict["loss"].update(loss.detach().item())
+                    else:
+                        loop_loss_dict["loss"].update(float(loss))
 
             if is_train:
                 should_step = ((batch_idx + 1) % self.grad_accum_steps == 0) or ((batch_idx + 1) == total_batches)
                 if should_step:
+                    if synthetic_adv_enabled:
+                        loss_for_backward = torch.stack(
+                            [value.reshape(()) for value in pending_losses]
+                        ).sum() / self.grad_accum_steps
+                        synthetic_metrics = {"loss": loss_for_backward.new_zeros(())}
+                        synthetic_autocast_ctx = (
+                            autocast(device_type=self._amp_device_type, dtype=self.amp_dtype)
+                            if self._amp_enabled
+                            else nullcontext()
+                        )
+                        with synthetic_autocast_ctx:
+                            _append_synthetic_domain_adversarial_loss_from_batches(
+                                synthetic_metrics,
+                                "loss",
+                                pending_synthetic_payloads,
+                            )
+                        synthetic_adv_loss = synthetic_metrics.get("synthetic_domain_adv_loss")
+                        synthetic_adv_value = 0.0
+                        synthetic_adv_scale = len(pending_losses) / self.grad_accum_steps
+                        if synthetic_adv_loss is not None:
+                            loss_for_backward = loss_for_backward + (
+                                synthetic_adv_loss * synthetic_adv_scale
+                            )
+                            synthetic_adv_value = synthetic_adv_loss.detach().item()
+                            for loss_name, metric_value in synthetic_metrics.items():
+                                if loss_name == "loss":
+                                    continue
+                                if loss_name not in loop_loss_dict:
+                                    loop_loss_dict[loss_name] = torchmetrics.MeanMetric()
+                                loop_loss_dict[loss_name].update(metric_value.detach().item())
+                        metric_loss_share = (
+                            synthetic_adv_value
+                            * synthetic_adv_scale
+                            / max(len(pending_loss_values), 1)
+                        )
+                        for loss_value in pending_loss_values:
+                            loop_loss_dict["loss"].update(loss_value + metric_loss_share)
+
+                        if self._use_scaler:
+                            self.grad_scaler.scale(loss_for_backward).backward()
+                        else:
+                            loss_for_backward.backward()
+
                     if self._use_scaler:
                         self.grad_scaler.step(self.optimizer)
                         self.grad_scaler.update()
@@ -318,6 +387,10 @@ class AMPTrainer(Trainer):
                     if self.annealing_scheduler_dict is not None:
                         for annealing_scheduler in self.annealing_scheduler_dict.values():
                             annealing_scheduler.step()
+                    if synthetic_adv_enabled:
+                        pending_losses.clear()
+                        pending_loss_values.clear()
+                        pending_synthetic_payloads.clear()
 
             metric_pred = _primary_model_output(Y_pred)
             metric_target = batch.get("classification_target", Y)
@@ -344,8 +417,8 @@ class AMPTrainer(Trainer):
             if batch_idx < (total_batches - 1):
                 pbar.set_postfix(
                     {
-                        f"{mode_lower}/{loss_name}": loop_loss_dict[loss_name].compute().item()
-                        for loss_name in loss_dict
+                        f"{mode_lower}/{name}": metric.compute().item()
+                        for name, metric in loop_loss_dict.items()
                     }
                 )
             else:

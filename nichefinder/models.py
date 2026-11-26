@@ -15,7 +15,7 @@ from torchmil.models import ABMIL, MILModel, TransformerABMIL, SmABMIL, IIBMIL, 
 
 from .losses import FlexibleInstanceCrossEntropyLoss, HardSampleWeightedBCEWithLogitsLoss, _weighted_hard_bce_with_logits
 
-from .contrastive import _append_contrastive_loss, _append_domain_adversarial_loss, _append_instance_domain_adversarial_loss, _build_domain_head, _fill_from_batch, _is_batch_dict, _masked_depth_loss, _scale_regularization, append_aux_features, unpack_encoder_output
+from .contrastive import SYNTHETIC_DOMAIN_ADV_PAYLOAD_KEY, _append_contrastive_loss, _append_domain_adversarial_loss, _append_instance_domain_adversarial_loss, _build_domain_head, _fill_from_batch, _is_batch_dict, _masked_depth_loss, _mean_pool_leave_one_out_scores_from_features, _scale_regularization, append_aux_features, unpack_encoder_output
 
 from .encoders import EfficientNetInstanceEncoder, _build_instance_encoder
 
@@ -41,6 +41,7 @@ class ImageABMILModel(MILModel):
         contrastive_temperature: float = 0.1,
         domain_adversarial_weight: float = 0.0,
         instance_domain_adversarial_weight: float = 0.0,
+        synthetic_domain_adversarial_weight: float = 0.0,
     ):
         super().__init__()
         self.encoder = _build_instance_encoder(
@@ -64,6 +65,7 @@ class ImageABMILModel(MILModel):
         self.contrastive_temperature = float(contrastive_temperature)
         self.domain_adversarial_weight = float(domain_adversarial_weight)
         self.instance_domain_adversarial_weight = float(instance_domain_adversarial_weight)
+        self.synthetic_domain_adversarial_weight = float(synthetic_domain_adversarial_weight)
         self.contrastive_pair_buffer: list[Dict[str, Any]] = []
         self.contrastive_pair_max = 8
         self.contrastive_pair_figure_path: Optional[str] = None
@@ -102,6 +104,11 @@ class ImageABMILModel(MILModel):
         self.instance_domain_head = (
             _build_domain_head(self.instance_feature_dim, dropout)
             if self.instance_domain_adversarial_weight > 0.0
+            else None
+        )
+        self.synthetic_domain_head = (
+            _build_domain_head(self.instance_feature_dim, dropout)
+            if self.synthetic_domain_adversarial_weight > 0.0
             else None
         )
 
@@ -213,6 +220,7 @@ class ImageABMILModel(MILModel):
         contrastive_exam=None,
         domain=None,
         sample_weight=None,
+        is_synthetic: Optional[torch.Tensor] = None,
         **kwargs,
     ):
         if _is_batch_dict(Y):
@@ -232,6 +240,7 @@ class ImageABMILModel(MILModel):
             contrastive_exam = batch.get("contrastive_exam")
             domain = batch.get("domain")
             sample_weight = batch.get("sample_weight")
+            is_synthetic = batch.get("is_synthetic", is_synthetic)
         if images is None or scales is None:
             raise ValueError(f"{self.__class__.__name__}.compute_loss requires images and scales")
         encoder_out = self.encoder(images, scales)
@@ -279,6 +288,7 @@ class ImageABMILModel(MILModel):
                     gamma=self.hard_sample_gamma,
                     min_weight=self.hard_sample_min_weight,
                     sample_weight=sample_weight,
+                    class_weights=getattr(self, "classification_class_weights", None),
                 )
                 losses["sample_weighted_bag_loss"] = weighted_bag_loss
                 losses[primary_key] = weighted_bag_loss
@@ -340,6 +350,15 @@ class ImageABMILModel(MILModel):
             self.instance_domain_adversarial_weight,
             mask,
         )
+        if self.synthetic_domain_adversarial_weight > 0.0 and is_synthetic is not None:
+            losses[SYNTHETIC_DOMAIN_ADV_PAYLOAD_KEY] = (
+                instance_features,
+                Y,
+                is_synthetic,
+                mask,
+                self.synthetic_domain_head,
+                self.synthetic_domain_adversarial_weight,
+            )
         return (Y_pred, timepoint_logits), losses
 
     def predict(self, images, scales, mask=None, return_inst_pred=False, return_depth=False, **kwargs):
@@ -386,6 +405,7 @@ class TransformerABMILModel(ImageABMILModel):
         contrastive_temperature: float = 0.1,
         domain_adversarial_weight: float = 0.0,
         instance_domain_adversarial_weight: float = 0.0,
+        synthetic_domain_adversarial_weight: float = 0.0,
     ) -> None:
         super().__init__(
             dropout=dropout,
@@ -403,6 +423,7 @@ class TransformerABMILModel(ImageABMILModel):
             contrastive_temperature=contrastive_temperature,
             domain_adversarial_weight=domain_adversarial_weight,
             instance_domain_adversarial_weight=instance_domain_adversarial_weight,
+            synthetic_domain_adversarial_weight=synthetic_domain_adversarial_weight,
         )
         self.abmil = TransformerABMIL(
             in_shape=(self._abmil_input_dim,),
@@ -474,6 +495,7 @@ class ImageClamSBModel(ImageABMILModel):
         contrastive_temperature: float = 0.1,
         domain_adversarial_weight: float = 0.0,
         instance_domain_adversarial_weight: float = 0.0,
+        synthetic_domain_adversarial_weight: float = 0.0,
     ) -> None:
         super().__init__(
             dropout=dropout,
@@ -491,6 +513,7 @@ class ImageClamSBModel(ImageABMILModel):
             contrastive_temperature=contrastive_temperature,
             domain_adversarial_weight=domain_adversarial_weight,
             instance_domain_adversarial_weight=instance_domain_adversarial_weight,
+            synthetic_domain_adversarial_weight=synthetic_domain_adversarial_weight,
         )
         self.abmil = CLAM_SB(
             in_shape=(self._abmil_input_dim,),
@@ -600,6 +623,7 @@ class ImageMeanPoolMILModel(MILModel):
         contrastive_temperature: float = 0.1,
         domain_adversarial_weight: float = 0.0,
         instance_domain_adversarial_weight: float = 0.0,
+        synthetic_domain_adversarial_weight: float = 0.0,
     ):
         super().__init__()
         self.encoder = _build_instance_encoder(
@@ -651,6 +675,7 @@ class ImageMeanPoolMILModel(MILModel):
         self.contrastive_temperature = float(contrastive_temperature)
         self.domain_adversarial_weight = float(domain_adversarial_weight)
         self.instance_domain_adversarial_weight = float(instance_domain_adversarial_weight)
+        self.synthetic_domain_adversarial_weight = float(synthetic_domain_adversarial_weight)
         self.contrastive_pair_buffer: list[Dict[str, Any]] = []
         self.contrastive_pair_max = 8
         self.contrastive_pair_figure_path: Optional[str] = None
@@ -662,6 +687,11 @@ class ImageMeanPoolMILModel(MILModel):
         self.instance_domain_head = (
             _build_domain_head(self.instance_feature_dim, dropout)
             if self.instance_domain_adversarial_weight > 0.0
+            else None
+        )
+        self.synthetic_domain_head = (
+            _build_domain_head(self.instance_feature_dim, dropout)
+            if self.synthetic_domain_adversarial_weight > 0.0
             else None
         )
 
@@ -694,6 +724,7 @@ class ImageMeanPoolMILModel(MILModel):
         contrastive_exam=None,
         domain=None,
         sample_weight=None,
+        is_synthetic: Optional[torch.Tensor] = None,
         **kwargs,
     ):
         if _is_batch_dict(Y):
@@ -708,6 +739,7 @@ class ImageMeanPoolMILModel(MILModel):
             contrastive_exam = batch.get("contrastive_exam")
             domain = batch.get("domain")
             sample_weight = batch.get("sample_weight")
+            is_synthetic = batch.get("is_synthetic", is_synthetic)
         if images is None or scales is None:
             raise ValueError(f"{self.__class__.__name__}.compute_loss requires images and scales")
         encoder_out = self.encoder(images, scales)
@@ -724,6 +756,7 @@ class ImageMeanPoolMILModel(MILModel):
             gamma=self.hard_sample_gamma,
             min_weight=self.hard_sample_min_weight,
             sample_weight=sample_weight,
+            class_weights=getattr(self, "classification_class_weights", None),
         )
         losses = {"loss": crit_loss}
 
@@ -746,19 +779,38 @@ class ImageMeanPoolMILModel(MILModel):
                 losses["scale_reg"] = reg_term
                 losses["loss"] = losses["loss"] + reg_term
 
+        contrastive_scores = None
+        if (
+            self.contrastive_loss_weight > 0.0
+            and isinstance(self.pool, MeanPool)
+            and contrastive_patient is not None
+            and contrastive_exam is not None
+        ):
+            target_signs = torch.where(
+                Y.float().view(-1) >= 0.5,
+                1.0,
+                -1.0,
+            )
+            contrastive_scores = _mean_pool_leave_one_out_scores_from_features(
+                instance_features,
+                self.classifier,
+                mask,
+                target_signs,
+            )
+
         _append_contrastive_loss(
             losses,
             "loss",
             instance_features,
             images,
             mask,
-            None,
+            contrastive_scores,
             False,
             contrastive_patient,
             contrastive_exam,
             self.contrastive_loss_weight,
             self.contrastive_topk,
-            self.contrastive_similarity,
+            "leave_one_out" if contrastive_scores is not None else self.contrastive_similarity,
             self.contrastive_temperature,
             getattr(self, "contrastive_pair_buffer", None),
             getattr(self, "contrastive_pair_max", 8),
@@ -780,6 +832,15 @@ class ImageMeanPoolMILModel(MILModel):
             self.instance_domain_adversarial_weight,
             mask,
         )
+        if self.synthetic_domain_adversarial_weight > 0.0 and is_synthetic is not None:
+            losses[SYNTHETIC_DOMAIN_ADV_PAYLOAD_KEY] = (
+                instance_features,
+                Y,
+                is_synthetic,
+                mask,
+                self.synthetic_domain_head,
+                self.synthetic_domain_adversarial_weight,
+            )
 
         return (logits, timepoint_logits), losses
 
@@ -975,6 +1036,7 @@ class AGPMILModel(MILModel):
         contrastive_temperature: float = 0.1,
         domain_adversarial_weight: float = 0.0,
         instance_domain_adversarial_weight: float = 0.0,
+        synthetic_domain_adversarial_weight: float = 0.0,
     ) -> None:
         super().__init__()
         self.encoder = _build_instance_encoder(
@@ -1047,6 +1109,7 @@ class AGPMILModel(MILModel):
         self.contrastive_temperature = float(contrastive_temperature)
         self.domain_adversarial_weight = float(domain_adversarial_weight)
         self.instance_domain_adversarial_weight = float(instance_domain_adversarial_weight)
+        self.synthetic_domain_adversarial_weight = float(synthetic_domain_adversarial_weight)
         self.contrastive_pair_buffer: list[Dict[str, Any]] = []
         self.contrastive_pair_max = 8
         self.contrastive_pair_figure_path: Optional[str] = None
@@ -1059,6 +1122,11 @@ class AGPMILModel(MILModel):
         self.instance_domain_head = (
             _build_domain_head(self.instance_feature_dim, dropout)
             if self.instance_domain_adversarial_weight > 0.0
+            else None
+        )
+        self.synthetic_domain_head = (
+            _build_domain_head(self.instance_feature_dim, dropout)
+            if self.synthetic_domain_adversarial_weight > 0.0
             else None
         )
 
@@ -1201,6 +1269,7 @@ class AGPMILModel(MILModel):
         contrastive_exam: Optional[torch.Tensor] = None,
         domain: Optional[torch.Tensor] = None,
         sample_weight: Optional[torch.Tensor] = None,
+        is_synthetic: Optional[torch.Tensor] = None,
         **kwargs,
     ):
         if _is_batch_dict(Y):
@@ -1215,6 +1284,7 @@ class AGPMILModel(MILModel):
             contrastive_exam = batch.get("contrastive_exam")
             domain = batch.get("domain")
             sample_weight = batch.get("sample_weight")
+            is_synthetic = batch.get("is_synthetic", is_synthetic)
         if images is None or scales is None:
             raise ValueError(f"{self.__class__.__name__}.compute_loss requires images and scales")
         encoder_out = self._encode_instances(images, scales, mask)
@@ -1242,6 +1312,7 @@ class AGPMILModel(MILModel):
                 gamma=self.hard_sample_gamma,
                 min_weight=self.hard_sample_min_weight,
                 sample_weight=sample_weight,
+                class_weights=getattr(self, "classification_class_weights", None),
             )
         elif self.num_classes > 2:
             target = Y.long()
@@ -1253,6 +1324,7 @@ class AGPMILModel(MILModel):
                 logits_samples.squeeze(-1).float(),
                 target.float(),
                 sample_weight=sample_weight,
+                class_weights=getattr(self, "classification_class_weights", None),
             )
 
         kl_term = (self.kl_factor / self.num_training_points) * kl
@@ -1306,6 +1378,15 @@ class AGPMILModel(MILModel):
             self.instance_domain_adversarial_weight,
             mask,
         )
+        if self.synthetic_domain_adversarial_weight > 0.0 and is_synthetic is not None:
+            losses[SYNTHETIC_DOMAIN_ADV_PAYLOAD_KEY] = (
+                instance_features,
+                Y,
+                is_synthetic,
+                mask,
+                self.synthetic_domain_head,
+                self.synthetic_domain_adversarial_weight,
+            )
 
         logits_mean = logits_samples.mean(dim=0)
         if self.num_classes == 2:

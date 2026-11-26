@@ -33,8 +33,9 @@ from PIL import Image, ImageFilter, ImageOps
 from collections import defaultdict
 
 from .config import DDPMScheduler, DEFAULT_DIFFUSION_BASE_MODEL, DEFAULT_DIFFUSION_CACHE_DIR, DEFAULT_DIFFUSION_PROMPT, DIFFUSERS_AVAILABLE, IMAGENET_MEAN, IMAGENET_STD, LoraConfig, PEFT_AVAILABLE, StableDiffusionPipeline, convert_state_dict_to_diffusers, get_peft_model_state_dict
-from .visualization import save_diffusion_embedding_projection
+from .visualization import _mean_pool_leave_one_out_scores, save_diffusion_embedding_projection
 from .contrastive import unpack_encoder_output
+from .models import ImageMeanPoolMILModel
 
 from .data import UltrasoundDataset, _get_dataset_phase, _set_dataset_phase, build_exam_dataloader
 
@@ -603,6 +604,7 @@ class DynamicSyntheticExamDataset(Dataset):
             item["contrastive_exam"] = torch.tensor([self.get_exam_code(exam_id)], dtype=torch.long)
         if "domain" not in item:
             item["domain"] = torch.tensor(0.0, dtype=torch.float32)
+        item["is_synthetic"] = torch.tensor(1.0, dtype=torch.float32)
         if "sample_weight" not in item:
             item["sample_weight"] = torch.tensor(1.0, dtype=torch.float32)
         if "uncertainty_weight" not in item:
@@ -633,7 +635,7 @@ class DynamicSyntheticExamDataset(Dataset):
 
 
 class StableDiffusionMILBalancer:
-    """Train SD1.5 LoRA on top-MIL-attention instances and synthesize minority bags."""
+    """Train SD1.5 LoRA on high-impact MIL instances and synthesize minority bags."""
 
     def __init__(
         self,
@@ -657,6 +659,7 @@ class StableDiffusionMILBalancer:
         synthetic_instances_per_exam: int = 4,
         generate_per_epoch: int = 4,
         random_seed: int = 42,
+        postprocess_images: bool = True,
     ) -> None:
         if not DIFFUSERS_AVAILABLE or not PEFT_AVAILABLE:
             raise ImportError("Diffusion balancing requires diffusers and peft to be installed.")
@@ -680,6 +683,7 @@ class StableDiffusionMILBalancer:
         self.synthetic_instances_per_exam = max(1, int(synthetic_instances_per_exam))
         self.generate_per_epoch = max(4, int(generate_per_epoch))
         self.random_seed = int(random_seed)
+        self.postprocess_images = bool(postprocess_images)
         self.pipe = None
         self.noise_scheduler = None
         self.optimizer = None
@@ -743,6 +747,7 @@ class StableDiffusionMILBalancer:
             num_workers=num_workers,
         )
         wrapped_model = getattr(model, "model", model)
+        mean_pool_model = type(wrapped_model) is ImageMeanPoolMILModel
         wrapped_model.eval()
         candidates: Dict[int, list[dict[str, Any]]] = defaultdict(list)
         previous_phase = _get_dataset_phase(exam_dataset)
@@ -753,26 +758,29 @@ class StableDiffusionMILBalancer:
                     batch_dev = batch.to(self.device) if hasattr(batch, "to") else {
                         k: (v.to(self.device) if torch.is_tensor(v) else v) for k, v in batch.items()
                     }
-                    pred_out = wrapped_model.predict(
-                        images=batch_dev["images"],
-                        scales=batch_dev["scales"],
-                        mask=batch_dev.get("mask"),
-                        raw_scales=batch_dev.get("raw_scales"),
-                        return_inst_pred=True,
-                    )
-                    if isinstance(pred_out, tuple) and len(pred_out) >= 2:
-                        att_scores = pred_out[1]
-                    else:
+                    if mean_pool_model:
                         att_scores = None
-                    if att_scores is None:
-                        att_scores = torch.ones(
-                            batch_dev["images"].shape[:2],
-                            device=self.device,
-                            dtype=torch.float32,
+                    else:
+                        pred_out = wrapped_model.predict(
+                            images=batch_dev["images"],
+                            scales=batch_dev["scales"],
+                            mask=batch_dev.get("mask"),
+                            raw_scales=batch_dev.get("raw_scales"),
+                            return_inst_pred=True,
                         )
-                    if att_scores.dim() == 3 and att_scores.size(-1) == 1:
-                        att_scores = att_scores.squeeze(-1)
-                    att_scores = att_scores.detach().float().cpu()
+                        if isinstance(pred_out, tuple) and len(pred_out) >= 2:
+                            att_scores = pred_out[1]
+                        else:
+                            att_scores = None
+                        if att_scores is None:
+                            att_scores = torch.ones(
+                                batch_dev["images"].shape[:2],
+                                device=self.device,
+                                dtype=torch.float32,
+                            )
+                        if att_scores.dim() == 3 and att_scores.size(-1) == 1:
+                            att_scores = att_scores.squeeze(-1)
+                        att_scores = att_scores.detach().float().cpu()
                     images_cpu = batch["images"].detach().cpu()
                     scales_cpu = batch["scales"].detach().cpu()
                     raw_scales_cpu = batch.get("raw_scales")
@@ -789,7 +797,17 @@ class StableDiffusionMILBalancer:
                             valid_indices = torch.nonzero(mask_flat, as_tuple=False).view(-1)
                         if valid_indices.numel() == 0:
                             continue
-                        scores = att_scores[bag_idx].view(-1)
+                        if mean_pool_model:
+                            scores = _mean_pool_leave_one_out_scores(
+                                wrapped_model,
+                                images_cpu[bag_idx],
+                                scales_cpu[bag_idx],
+                                mask_cpu[bag_idx] if mask_cpu is not None else None,
+                                self.device,
+                                target_sign=1.0 if label == 1 else -1.0,
+                            )
+                        else:
+                            scores = att_scores[bag_idx].view(-1)
                         for inst_idx in valid_indices.tolist():
                             candidates[label].append(
                                 {
@@ -843,7 +861,7 @@ class StableDiffusionMILBalancer:
         self._ensure_pipeline()
         candidates = self._training_candidates()
         if not candidates:
-            print(f"[diffusion] Epoch {epoch}: no top-attention candidates; skipping LoRA step.")
+            print(f"[diffusion] Epoch {epoch}: no high-impact candidates; skipping LoRA step.")
             return 0
         self.pipe.unet.train()
         rng = random.Random(self.random_seed + epoch * 1009)
@@ -940,12 +958,13 @@ class StableDiffusionMILBalancer:
                 reference_mask = _scan_mask_from_imagenet_tensor(
                     reference_candidates[reference_index]["image"]
                 )
-            images.append(
-                _blacken_synthetic_ultrasound_background(
-                    result.images[0],
+            generated_image = result.images[0]
+            if self.postprocess_images:
+                generated_image = _blacken_synthetic_ultrasound_background(
+                    generated_image,
                     reference_mask=reference_mask,
                 )
-            )
+            images.append(generated_image)
         return images
 
     def make_synthetic_items(self, epoch: int) -> list[dict[str, Any]]:
@@ -961,7 +980,7 @@ class StableDiffusionMILBalancer:
                 continue
             candidates = self.cached_candidates.get(int(label), [])
             if not candidates:
-                print(f"[diffusion] Epoch {epoch}: cannot synthesize label {label}; no top-attention source images.")
+                print(f"[diffusion] Epoch {epoch}: cannot synthesize label {label}; no high-impact source images.")
                 continue
             for synth_idx in range(deficit):
                 pil_images = self.generate_images_for_label(label, self.synthetic_instances_per_exam, epoch + synth_idx)

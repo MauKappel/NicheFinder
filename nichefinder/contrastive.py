@@ -12,9 +12,11 @@ import numpy as np
 
 import matplotlib.pyplot as plt
 
-from typing import Optional, Union, Dict, Tuple, Any
+from typing import Optional, Union, Dict, Tuple, Any, Sequence
 
 from .config import IMAGENET_MEAN, IMAGENET_STD
+
+SYNTHETIC_DOMAIN_ADV_PAYLOAD_KEY = "_synthetic_domain_adv_payload"
 
 
 def unpack_encoder_output(output) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
@@ -129,7 +131,11 @@ def _contrastive_attention_importance(
     valid_mask: torch.Tensor,
     attention_is_normalized: bool = False,
 ) -> Optional[torch.Tensor]:
-    if attention_scores is None or not torch.is_tensor(attention_scores):
+    if attention_scores is None:
+        importance = valid_mask.to(dtype=torch.float32)
+        denom = importance.sum(dim=1, keepdim=True).clamp_min(1e-6)
+        return importance / denom
+    if not torch.is_tensor(attention_scores):
         return None
     scores = attention_scores
     if scores.dim() == 3 and scores.size(-1) == 1:
@@ -146,6 +152,83 @@ def _contrastive_attention_importance(
         scores = scores.masked_fill(~valid_mask, torch.finfo(scores.dtype).min)
         importance = torch.softmax(scores, dim=1)
     return torch.where(has_valid, importance, torch.zeros_like(importance))
+
+
+def _mean_pool_leave_one_out_scores_from_features(
+    instance_features: torch.Tensor,
+    classifier: nn.Module,
+    mask: Optional[torch.Tensor],
+    target_signs: torch.Tensor,
+    residual_weight: float = 0.1,
+) -> torch.Tensor:
+    if instance_features.dim() != 3:
+        raise ValueError("Mean-pool instance features must have shape (batch, bag, feature)")
+
+    batch_size, bag_size, _ = instance_features.shape
+    if mask is None:
+        valid_mask = torch.ones(
+            (batch_size, bag_size),
+            device=instance_features.device,
+            dtype=torch.bool,
+        )
+    else:
+        valid_mask = mask
+        if valid_mask.dim() == 3 and valid_mask.size(-1) == 1:
+            valid_mask = valid_mask.squeeze(-1)
+        if valid_mask.dim() != 2 or tuple(valid_mask.shape) != (batch_size, bag_size):
+            raise ValueError("Mean-pool mask does not match the instance feature shape")
+        valid_mask = valid_mask.to(device=instance_features.device, dtype=torch.bool)
+
+    target_signs = torch.as_tensor(
+        target_signs,
+        device=instance_features.device,
+        dtype=torch.float32,
+    ).reshape(-1)
+    if target_signs.numel() != batch_size:
+        raise ValueError("Mean-pool target signs must contain one value per bag")
+
+    scores = torch.zeros(
+        (batch_size, bag_size),
+        device=instance_features.device,
+        dtype=torch.float32,
+    )
+    dropout_modules = [
+        module for module in classifier.modules()
+        if isinstance(module, nn.Dropout)
+    ]
+    dropout_states = [module.training for module in dropout_modules]
+    for module in dropout_modules:
+        module.eval()
+
+    try:
+        with torch.no_grad():
+            detached_features = instance_features.detach()
+            for bag_idx in range(batch_size):
+                valid_indices = torch.nonzero(valid_mask[bag_idx], as_tuple=False).view(-1)
+                if valid_indices.numel() == 0:
+                    continue
+                valid_features = detached_features[bag_idx].index_select(0, valid_indices)
+                feature_sum = valid_features.sum(dim=0)
+                valid_count = valid_indices.numel()
+
+                def bag_logit(bag_embedding: torch.Tensor) -> torch.Tensor:
+                    classifier_logit = classifier(bag_embedding.unsqueeze(0)).reshape(-1)[0]
+                    return classifier_logit.float() + residual_weight * bag_embedding[0].float()
+
+                full_logit = bag_logit(feature_sum / valid_count)
+                for position, instance_index in enumerate(valid_indices):
+                    if valid_count == 1:
+                        loo_embedding = torch.zeros_like(feature_sum)
+                    else:
+                        loo_embedding = (feature_sum - valid_features[position]) / (valid_count - 1)
+                    scores[bag_idx, instance_index] = target_signs[bag_idx] * (
+                        full_logit - bag_logit(loo_embedding)
+                    )
+    finally:
+        for module, was_training in zip(dropout_modules, dropout_states):
+            module.train(was_training)
+
+    return scores.detach()
 
 
 def _same_patient_contrastive_loss(
@@ -184,8 +267,8 @@ def _same_patient_contrastive_loss(
 
     k = max(1, int(topk))
     similarity_key = str(similarity_source or "attention").lower()
-    if similarity_key not in {"attention", "att", "mil_attention"}:
-        raise ValueError("contrastive similarity_source must be attention")
+    if similarity_key not in {"attention", "att", "mil_attention", "leave_one_out", "loo"}:
+        raise ValueError("contrastive similarity_source must be attention or leave_one_out")
     importance = _contrastive_attention_importance(attention_scores, valid_mask, attention_is_normalized)
     if importance is None:
         return None
@@ -400,12 +483,11 @@ def _grad_reverse(x: torch.Tensor, lambd: float = 1.0) -> torch.Tensor:
 
 
 def _build_domain_head(input_dim: int, dropout: float = 0.0) -> nn.Module:
-    hidden_dim = max(input_dim // 2, 64)
     return nn.Sequential(
-        nn.Linear(input_dim, hidden_dim),
+        nn.Linear(input_dim, input_dim // 2),
+        nn.LayerNorm(input_dim // 2),
         nn.GELU(),
-        nn.Dropout(dropout) if dropout > 0.0 else nn.Identity(),
-        nn.Linear(hidden_dim, 1),
+        nn.Linear(input_dim // 2, 1),
     )
 
 
@@ -475,3 +557,175 @@ def _append_instance_domain_adversarial_loss(
     weighted_domain_loss = domain_loss * float(weight)
     losses["instance_domain_adv_loss"] = weighted_domain_loss
     losses[primary_key] = losses[primary_key] + weighted_domain_loss
+
+
+def _append_synthetic_domain_adversarial_loss(
+    losses: Dict[str, torch.Tensor],
+    primary_key: str,
+    instance_features: torch.Tensor,
+    class_targets: torch.Tensor,
+    synthetic_targets: Optional[torch.Tensor],
+    domain_head: Optional[nn.Module],
+    weight: float,
+    mask: Optional[torch.Tensor] = None,
+) -> None:
+    if weight <= 0.0 or synthetic_targets is None or domain_head is None:
+        return
+    if instance_features.dim() != 3:
+        return
+
+    batch_size, bag_size, _ = instance_features.shape
+    class_labels = class_targets.to(device=instance_features.device).view(-1)
+    source_labels = synthetic_targets.to(device=instance_features.device).view(-1)
+    effective_batch = min(batch_size, class_labels.numel(), source_labels.numel())
+    if effective_batch == 0:
+        return
+    class_labels = class_labels[:effective_batch].round().long()
+    source_labels = source_labels[:effective_batch].float()
+    features = instance_features[:effective_batch]
+    if mask is None:
+        valid_mask = torch.ones(
+            effective_batch,
+            bag_size,
+            device=instance_features.device,
+            dtype=torch.bool,
+        )
+    else:
+        valid_mask = mask[:effective_batch].to(device=instance_features.device)
+        if valid_mask.dim() == 3 and valid_mask.size(-1) == 1:
+            valid_mask = valid_mask.squeeze(-1)
+        if valid_mask.dim() != 2 or valid_mask.shape[1] != bag_size:
+            return
+        valid_mask = valid_mask > 0.5
+
+    class_losses = []
+    class_real_recalls = []
+    class_synthetic_recalls = []
+    class_predicted_synthetic_rates = []
+    for class_label in class_labels.unique():
+        class_bag_mask = class_labels == class_label
+        real_bag_mask = class_bag_mask & (source_labels < 0.5)
+        synthetic_bag_mask = class_bag_mask & (source_labels >= 0.5)
+        if not real_bag_mask.any().item() or not synthetic_bag_mask.any().item():
+            continue
+
+        class_valid_mask = valid_mask[class_bag_mask]
+        class_features = features[class_bag_mask][class_valid_mask]
+        class_sources = source_labels[class_bag_mask].view(-1, 1).expand(-1, bag_size)[class_valid_mask]
+        if not (class_sources < 0.5).any().item() or not (class_sources >= 0.5).any().item():
+            continue
+        logits = domain_head(_grad_reverse(class_features, 1.0)).squeeze(-1)
+        source_losses = []
+        source_recalls = []
+        source_predicted_synthetic_rates = []
+        for is_synthetic in (False, True):
+            source_mask = (class_sources >= 0.5) if is_synthetic else (class_sources < 0.5)
+            targets = class_sources[source_mask]
+            source_logits = logits[source_mask].float()
+            source_targets = targets.float()
+            source_losses.append(F.binary_cross_entropy_with_logits(source_logits, source_targets))
+            predicted_synthetic = source_logits >= 0.0
+            source_recalls.append((predicted_synthetic == is_synthetic).float().mean())
+            source_predicted_synthetic_rates.append(predicted_synthetic.float().mean())
+        class_losses.append(torch.stack(source_losses).mean())
+        class_real_recalls.append(source_recalls[0])
+        class_synthetic_recalls.append(source_recalls[1])
+        class_predicted_synthetic_rates.append(torch.stack(source_predicted_synthetic_rates).mean())
+
+    if not class_losses:
+        return
+    domain_loss = torch.stack(class_losses).mean()
+    weighted_domain_loss = domain_loss * float(weight)
+    losses["synthetic_domain_adv_loss"] = weighted_domain_loss
+    losses["synthetic_domain_adv_raw_loss"] = domain_loss.detach()
+    losses["synthetic_domain_adv_real_recall"] = torch.stack(class_real_recalls).mean().detach()
+    losses["synthetic_domain_adv_synthetic_recall"] = torch.stack(class_synthetic_recalls).mean().detach()
+    losses["synthetic_domain_adv_predicted_synthetic_rate"] = (
+        torch.stack(class_predicted_synthetic_rates).mean().detach()
+    )
+    losses["synthetic_domain_adv_accuracy"] = (
+        losses["synthetic_domain_adv_real_recall"] + losses["synthetic_domain_adv_synthetic_recall"]
+    ) / 2.0
+    losses[primary_key] = losses[primary_key] + weighted_domain_loss
+
+
+def _append_synthetic_domain_adversarial_loss_from_batches(
+    losses: Dict[str, torch.Tensor],
+    primary_key: str,
+    payloads: Sequence[Tuple[
+        torch.Tensor,
+        torch.Tensor,
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
+        Optional[nn.Module],
+        float,
+    ]],
+) -> None:
+    if not payloads:
+        return
+
+    domain_head = payloads[0][4]
+    weight = payloads[0][5]
+    if domain_head is None or weight <= 0.0:
+        return
+    if any(payload[4] is not domain_head or payload[5] != weight for payload in payloads):
+        raise ValueError("Synthetic domain-adversarial payloads must use the same head and weight")
+
+    image_features = []
+    image_classes = []
+    image_sources = []
+    for features, classes, sources, mask, _, _ in payloads:
+        if sources is None:
+            continue
+        if features.dim() != 3:
+            raise ValueError("Synthetic domain-adversarial features must have shape [batch, images, features]")
+
+        batch_size, bag_size, _ = features.shape
+        class_labels = classes.to(device=features.device).view(-1)
+        source_labels = sources.to(device=features.device).view(-1)
+        effective_batch = min(batch_size, class_labels.numel(), source_labels.numel())
+        if effective_batch == 0:
+            continue
+        features = features[:effective_batch]
+        class_labels = class_labels[:effective_batch]
+        source_labels = source_labels[:effective_batch]
+
+        if mask is None:
+            valid_mask = torch.ones(
+                effective_batch,
+                bag_size,
+                device=features.device,
+                dtype=torch.bool,
+            )
+        else:
+            valid_mask = mask[:effective_batch].to(device=features.device)
+            if valid_mask.dim() == 3 and valid_mask.size(-1) == 1:
+                valid_mask = valid_mask.squeeze(-1)
+            if valid_mask.dim() != 2 or valid_mask.shape != (effective_batch, bag_size):
+                raise ValueError("Synthetic domain-adversarial mask must match the batch and image dimensions")
+            valid_mask = valid_mask > 0.5
+
+        if not valid_mask.any().item():
+            continue
+        image_features.append(features[valid_mask])
+        image_classes.append(
+            class_labels.view(-1, 1).expand(-1, bag_size)[valid_mask]
+        )
+        image_sources.append(
+            source_labels.view(-1, 1).expand(-1, bag_size)[valid_mask]
+        )
+
+    if not image_features:
+        return
+    features = torch.cat(image_features, dim=0).unsqueeze(1)
+    class_labels = torch.cat(image_classes, dim=0)
+    source_labels = torch.cat(image_sources, dim=0)
+    _append_synthetic_domain_adversarial_loss(
+        losses,
+        primary_key,
+        features,
+        class_labels,
+        source_labels,
+        domain_head,
+        weight,
+    )

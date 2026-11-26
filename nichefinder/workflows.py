@@ -19,10 +19,11 @@ from torchmetrics.classification import BinaryAccuracy, BinaryF1Score, BinaryRec
 from .config import DEFAULT_DIFFUSION_BASE_MODEL, DEFAULT_DIFFUSION_CACHE_DIR, DEFAULT_DIFFUSION_PROMPT
 from .data import EpochClassBalancedSubset, EpochResampledSubset, ExamBagDataset, SamePatientPairBatchSampler, UltrasoundDataset, _set_dataset_epoch, _set_dataset_phase, build_exam_dataloader, calculate_auc_safely, gather_exam_metadata, split_train_val_indices
 from .diffusion import DynamicSyntheticExamDataset, StableDiffusionMILBalancer
-from .visualization import visualize_top_bag_instances
+from .visualization import save_combined_test_set_gradcam, visualize_top_bag_instances
 from .models import AGPMILModel, ImageABMILModel, ImageClamSBModel, ImageMaxPoolMILModel, ImageMeanPoolMILModel, TransformerABMILModel
 from .training import AMPTrainer, LogitBinaryAccuracy
 from .checkpoints import load_fold_checkpoint
+from .losses import HardSampleWeightedBCEWithLogitsLoss, balanced_binary_class_weights
 
 
 def _validate_learning_rate_config(learning_rate: float, min_learning_rate: float) -> None:
@@ -32,6 +33,11 @@ def _validate_learning_rate_config(learning_rate: float, min_learning_rate: floa
         raise ValueError(f"min_learning_rate must be non-negative, got {min_learning_rate}")
     if min_learning_rate > learning_rate:
         raise ValueError(f"min_learning_rate must be <= learning_rate, got {min_learning_rate} > {learning_rate}")
+
+
+def _model_output_dir(output_root: str, model_name: str, run_name: Optional[str] = None) -> str:
+    directory_name = f"{model_name}_{run_name}" if run_name else model_name
+    return os.path.join(output_root, directory_name)
 
 
 def run_abmil_pipeline(
@@ -519,6 +525,7 @@ def _create_mil_model(
     contrastive_temperature: float = 0.1,
     domain_adversarial_weight: float = 0.0,
     instance_domain_adversarial_weight: float = 0.0,
+    synthetic_domain_adversarial_weight: float = 0.0,
 ) -> MILModel:
     name = model_name.lower()
     encoder_kwargs = encoder_kwargs or {}
@@ -554,6 +561,7 @@ def _create_mil_model(
             contrastive_temperature=contrastive_temperature,
             domain_adversarial_weight=domain_adversarial_weight,
             instance_domain_adversarial_weight=instance_domain_adversarial_weight,
+            synthetic_domain_adversarial_weight=synthetic_domain_adversarial_weight,
         )
     if name == "abmil":
         return ImageABMILModel(
@@ -569,6 +577,7 @@ def _create_mil_model(
             contrastive_temperature=contrastive_temperature,
             domain_adversarial_weight=domain_adversarial_weight,
             instance_domain_adversarial_weight=instance_domain_adversarial_weight,
+            synthetic_domain_adversarial_weight=synthetic_domain_adversarial_weight,
         )
     if name in {"clam_sb_reference", "clam_sb"}:
         return ImageClamSBModel(
@@ -584,6 +593,7 @@ def _create_mil_model(
             contrastive_temperature=contrastive_temperature,
             domain_adversarial_weight=domain_adversarial_weight,
             instance_domain_adversarial_weight=instance_domain_adversarial_weight,
+            synthetic_domain_adversarial_weight=synthetic_domain_adversarial_weight,
         )
     if name in {"mean", "meanpool", "image_mean"}:
         return ImageMeanPoolMILModel(
@@ -599,6 +609,7 @@ def _create_mil_model(
             contrastive_temperature=contrastive_temperature,
             domain_adversarial_weight=domain_adversarial_weight,
             instance_domain_adversarial_weight=instance_domain_adversarial_weight,
+            synthetic_domain_adversarial_weight=synthetic_domain_adversarial_weight,
         )
     if name in {"max", "maxpool", "image_max"}:
         return ImageMaxPoolMILModel(
@@ -614,6 +625,7 @@ def _create_mil_model(
             contrastive_temperature=contrastive_temperature,
             domain_adversarial_weight=domain_adversarial_weight,
             instance_domain_adversarial_weight=instance_domain_adversarial_weight,
+            synthetic_domain_adversarial_weight=synthetic_domain_adversarial_weight,
         )
     if name in {"transformerabmil", "transformer_abmil"}:
         return TransformerABMILModel(
@@ -629,6 +641,7 @@ def _create_mil_model(
             contrastive_temperature=contrastive_temperature,
             domain_adversarial_weight=domain_adversarial_weight,
             instance_domain_adversarial_weight=instance_domain_adversarial_weight,
+            synthetic_domain_adversarial_weight=synthetic_domain_adversarial_weight,
         )
     raise ValueError(f"Unsupported model name '{model_name}'")
 
@@ -681,7 +694,7 @@ def _classification_label_for_dataset_index(dataset: Dataset, index: int) -> Opt
                 return _classification_label_for_dataset_index(sub_ds, index - offset)
             offset = next_offset
         return None
-    if isinstance(dataset, EpochResampledSubset):
+    if isinstance(dataset, (EpochResampledSubset, EpochClassBalancedSubset)):
         if not dataset.indices:
             return None
         return _classification_label_for_dataset_index(dataset.dataset, int(dataset.indices[index]))
@@ -698,6 +711,26 @@ def _classification_label_for_dataset_index(dataset: Dataset, index: int) -> Opt
 
 def _classification_labels_for_epoch_balance(dataset: Dataset) -> list[Optional[int]]:
     return [_classification_label_for_dataset_index(dataset, idx) for idx in range(len(dataset))]
+
+
+def _configure_class_weighting(model: nn.Module, dataset: Dataset) -> Dict[str, Any]:
+    counts = {0: 0, 1: 0}
+    for label in _classification_labels_for_epoch_balance(dataset):
+        if label is None:
+            continue
+        if label not in counts:
+            raise ValueError(f"Balanced class weighting requires binary labels, got {label}")
+        counts[label] += 1
+    weights = balanced_binary_class_weights(counts)
+    weight_tensor = torch.tensor(weights, dtype=torch.float32)
+    if "classification_class_weights" not in model._buffers:
+        model.register_buffer("classification_class_weights", weight_tensor, persistent=False)
+    else:
+        model.classification_class_weights = weight_tensor.to(model.classification_class_weights.device)
+    for module in model.modules():
+        if isinstance(module, HardSampleWeightedBCEWithLogitsLoss):
+            module.set_class_weights(model.classification_class_weights)
+    return {"mode": "balanced", "class_counts": counts, "class_weights": list(weights)}
 
 
 def _balance_fold_indices(
@@ -797,6 +830,7 @@ def run_model_crossval(
     contrastive_temperature: float = 0.1,
     domain_adversarial_weight: float = 0.0,
     instance_domain_adversarial_weight: float = 0.0,
+    synthetic_domain_adversarial_weight: float = 0.0,
     enable_diffusion_balancing: bool = False,
     diffusion_base_model: str = DEFAULT_DIFFUSION_BASE_MODEL,
     diffusion_prompt: str = DEFAULT_DIFFUSION_PROMPT,
@@ -816,8 +850,25 @@ def run_model_crossval(
     diffusion_attention_source: str = "healthy",
     resume_existing: bool = False,
     gradcam_postprocess: bool = True,
+    diffusion_postprocess: bool = True,
+    class_weighting: str = "none",
+    run_name: Optional[str] = None,
+    eval_only_combined_gradcam_dir: Optional[str] = None,
 ) -> Dict[str, Any]:
     _validate_learning_rate_config(learning_rate, min_learning_rate)
+    if eval_only_combined_gradcam_dir is not None and not eval_only:
+        raise ValueError("eval_only_combined_gradcam_dir requires eval_only=True")
+    if class_weighting not in {"none", "balanced"}:
+        raise ValueError("class_weighting must be 'none' or 'balanced'")
+    if not np.isfinite(synthetic_domain_adversarial_weight) or synthetic_domain_adversarial_weight < 0.0:
+        raise ValueError(
+            "synthetic_domain_adversarial_weight must be finite and non-negative, "
+            f"got {synthetic_domain_adversarial_weight}"
+        )
+    if synthetic_domain_adversarial_weight > 0.0 and not enable_diffusion_balancing:
+        raise ValueError(
+            "synthetic_domain_adversarial_weight requires enable_diffusion_balancing"
+        )
     if not hasattr(base_dataset, "exam_to_indices"):
         raise AttributeError("Base dataset must provide an exam_to_indices mapping")
 
@@ -842,7 +893,7 @@ def run_model_crossval(
     np.random.seed(random_seed)
     random.seed(random_seed)
 
-    model_dir = os.path.join(output_root, model_name)
+    model_dir = _model_output_dir(output_root, model_name, run_name)
     if eval_only:
         for fold in range(1, n_splits + 1):
             checkpoint_path = os.path.abspath(os.path.join(model_dir, f"fold_{fold}", "model.pt"))
@@ -853,13 +904,24 @@ def run_model_crossval(
                 )
     os.makedirs(model_dir, exist_ok=True)
     fold_metrics: list[Dict[str, float]] = []
+    supports_combined_gradcam = model_name.lower() in {"agpmil", "mean", "meanpool", "image_mean"}
+    if eval_only_combined_gradcam_dir is not None and not supports_combined_gradcam:
+        print(
+            f"[{model_name}] Combined test-set Grad-CAM is unsupported for this model; "
+            "no combined figures will be created."
+        )
 
     for fold, (train_val_idx, test_idx) in enumerate(splitter.split(np.zeros_like(labels), labels, patients), start=1):
+        combined_gradcam_entries: Optional[list[Dict[str, Any]]] = (
+            []
+            if eval_only_combined_gradcam_dir is not None and supports_combined_gradcam
+            else None
+        )
         fold_dir = os.path.join(model_dir, f"fold_{fold}")
         metrics_path = os.path.join(fold_dir, "metrics.json")
         predictions_path = os.path.join(fold_dir, "predictions.json")
         ckpt_path = os.path.join(fold_dir, "model.pt")
-        if resume_existing:
+        if resume_existing and not eval_only:
             existing_fold_metric = _load_json(metrics_path)
             existing_predictions = _load_json(predictions_path)
             if existing_fold_metric is not None and existing_predictions is not None:
@@ -1027,17 +1089,17 @@ def run_model_crossval(
                 diffusion_train_all_candidates = True
                 print(
                     f"[{model_name}] Fold {fold}: diffusion LoRA will train from "
-                    f"{len(healthy_train_dataset)} healthy exams after MIL attention scoring"
+                    f"{len(healthy_train_dataset)} healthy exams after MIL instance scoring"
                 )
             else:
                 print(
-                    f"[{model_name}] Fold {fold}: diffusion attention source requested healthy_dataset, "
+                    f"[{model_name}] Fold {fold}: diffusion source requested healthy_dataset, "
                     "but it is empty; falling back to supervised train exams"
                 )
         else:
             print(
                 f"[{model_name}] Fold {fold}: diffusion LoRA will train from supervised train exams "
-                "after MIL attention scoring"
+                "after MIL instance scoring"
             )
 
         def _make_train_loader(dataset_for_loader: Dataset, epoch_seed_offset: int = 0) -> DataLoader:
@@ -1097,7 +1159,27 @@ def run_model_crossval(
             contrastive_temperature=contrastive_temperature,
             domain_adversarial_weight=domain_adversarial_weight,
             instance_domain_adversarial_weight=instance_domain_adversarial_weight,
+            synthetic_domain_adversarial_weight=synthetic_domain_adversarial_weight,
         )
+        class_weighting_info = None
+
+        def _update_class_weighting(dataset: Dataset) -> None:
+            nonlocal class_weighting_info
+            if class_weighting != "balanced":
+                return
+            info = _configure_class_weighting(model, dataset)
+            if info != class_weighting_info:
+                print(
+                    f"[{model_name}] Fold {fold}: balanced class weighting | "
+                    f"training exam counts {info['class_counts']} | "
+                    f"weights [0, 1] = {info['class_weights']}"
+                )
+                if not all(info["class_counts"].values()):
+                    print("Only one or no valid training classes; using unit class weights.")
+                _save_json(os.path.join(fold_dir, "class_weighting.json"), info)
+            class_weighting_info = info
+
+        _update_class_weighting(train_dataset_for_loader)
         model.to(device)
         if isinstance(model, AGPMILModel):
             model.set_eval_agp_sample_indices(agp_eval_sample_indices)
@@ -1156,13 +1238,14 @@ def run_model_crossval(
                     synthetic_instances_per_exam=diffusion_synthetic_instances_per_exam,
                     generate_per_epoch=4,
                     random_seed=random_seed + fold * 1009,
+                    postprocess_images=diffusion_postprocess,
                 )
 
                 def _diffusion_epoch_begin(epoch: int, _loader: DataLoader, _trainer: AMPTrainer):
                     assert diffusion_balancer is not None
                     should_refresh_diffusion = epoch == 1 or epoch % diffusion_balancer.refresh_interval == 0
                     if should_refresh_diffusion:
-                        print(f"[diffusion] Fold {fold} epoch {epoch}: refreshing top MIL-attention instances")
+                        print(f"[diffusion] Fold {fold} epoch {epoch}: refreshing high-impact MIL instances")
                         diffusion_balancer.collect_top_attention_instances(
                             model=model,
                             exam_dataset=diffusion_attention_dataset,
@@ -1209,6 +1292,7 @@ def run_model_crossval(
                             f"[diffusion] Fold {fold} epoch {epoch}: added {len(diffusion_synthetic_dataset)} "
                             f"synthetic exams to training only | train counts {dict(final_label_counts)}"
                         )
+                    _update_class_weighting(loader_dataset)
                     return _make_train_loader(loader_dataset, epoch_seed_offset=epoch)
 
                 def _diffusion_train_end(_trainer: AMPTrainer):
@@ -1503,7 +1587,7 @@ def run_model_crossval(
         )
 
         viz_dir = os.path.join(fold_dir, "viz")
-        if model_name.lower() == "agpmil":
+        if model_name.lower() in {"agpmil", "mean", "meanpool", "image_mean"}:
             visualize_top_bag_instances(
                 model=model,
                 gradcam_postprocess=gradcam_postprocess,
@@ -1513,7 +1597,23 @@ def run_model_crossval(
                 top_k=4,
                 num_pos=4,
                 num_neg=4,
+                all_test_data=eval_only,
+                combined_figure_entries=combined_gradcam_entries,
+                fold_number=fold if combined_gradcam_entries is not None else None,
             )
+            if combined_gradcam_entries is not None and eval_only_combined_gradcam_dir is not None:
+                if combined_gradcam_entries:
+                    combined_path = os.path.join(
+                        eval_only_combined_gradcam_dir,
+                        f"{model_name.lower()}_fold_{fold}_combined_test_set_gradcam.png",
+                    )
+                    saved_path = save_combined_test_set_gradcam(
+                        combined_gradcam_entries,
+                        combined_path,
+                    )
+                    print(f"[{model_name}] Fold {fold} combined Grad-CAM saved to {saved_path}")
+                else:
+                    print(f"[{model_name}] Fold {fold}: no valid Grad-CAM instances for combined figure.")
 
         _save_json(metrics_path, fold_metric)
         _save_json(
@@ -1586,6 +1686,7 @@ def run_model_suite(
     contrastive_temperature: float = 0.1,
     domain_adversarial_weight: float = 0.0,
     instance_domain_adversarial_weight: float = 0.0,
+    synthetic_domain_adversarial_weight: float = 0.0,
     enable_diffusion_balancing: bool = False,
     diffusion_base_model: str = DEFAULT_DIFFUSION_BASE_MODEL,
     diffusion_prompt: str = DEFAULT_DIFFUSION_PROMPT,
@@ -1605,11 +1706,17 @@ def run_model_suite(
     diffusion_attention_source: str = "healthy",
     resume_existing: bool = False,
     gradcam_postprocess: bool = True,
+    diffusion_postprocess: bool = True,
+    class_weighting: str = "none",
+    run_name: Optional[str] = None,
+    eval_only_combined_gradcam_dir: Optional[str] = None,
 ) -> Dict[str, Any]:
+    if eval_only_combined_gradcam_dir is not None and not eval_only:
+        raise ValueError("eval_only_combined_gradcam_dir requires eval_only=True")
     suite_results: Dict[str, Any] = {}
     for model_name in model_names:
-        model_result_path = os.path.join(output_root, model_name, "results.json")
-        if resume_existing:
+        model_result_path = os.path.join(_model_output_dir(output_root, model_name, run_name), "results.json")
+        if resume_existing and not eval_only:
             existing_model_result = _load_json(model_result_path)
             if existing_model_result is not None:
                 suite_results[model_name] = existing_model_result
@@ -1621,6 +1728,7 @@ def run_model_suite(
             base_dataset=base_dataset,
             device=device,
             output_root=output_root,
+            run_name=run_name,
             num_epochs=num_epochs,
             batch_size=batch_size,
             num_workers=num_workers,
@@ -1633,6 +1741,7 @@ def run_model_suite(
             min_learning_rate=min_learning_rate,
             hard_sample_gamma=hard_sample_gamma,
             hard_sample_min_weight=hard_sample_min_weight,
+            class_weighting=class_weighting,
             l1_lambda=l1_lambda,
             depth_loss_weight=depth_loss_weight,
             timepoint_loss_weight=timepoint_loss_weight,
@@ -1647,7 +1756,9 @@ def run_model_suite(
             concat_healthy_to_train=concat_healthy_to_train,
             healthy_sample_weight=healthy_sample_weight,
             eval_only=eval_only,
+            eval_only_combined_gradcam_dir=eval_only_combined_gradcam_dir,
             gradcam_postprocess=gradcam_postprocess,
+            diffusion_postprocess=diffusion_postprocess,
             agp_eval_sample_indices=agp_eval_sample_indices,
             agp_mean_type=agp_mean_type,
             agp_post_activation=agp_post_activation,
@@ -1658,6 +1769,7 @@ def run_model_suite(
             contrastive_temperature=contrastive_temperature,
             domain_adversarial_weight=domain_adversarial_weight,
             instance_domain_adversarial_weight=instance_domain_adversarial_weight,
+            synthetic_domain_adversarial_weight=synthetic_domain_adversarial_weight,
             enable_diffusion_balancing=enable_diffusion_balancing,
             diffusion_base_model=diffusion_base_model,
             diffusion_prompt=diffusion_prompt,

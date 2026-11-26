@@ -2,6 +2,7 @@
 
 import os
 import csv
+import io
 
 import torch
 
@@ -20,6 +21,8 @@ import math
 
 from typing import Optional, Union, Dict, Tuple, Any, Callable
 
+from PIL import Image, ImageDraw, ImageFont
+from skimage.metrics import structural_similarity
 from sklearn.manifold import TSNE
 from sklearn.preprocessing import StandardScaler
 
@@ -27,8 +30,39 @@ from pytorch_grad_cam.utils.image import show_cam_on_image, preprocess_image
 
 from .config import IMAGENET_MEAN, IMAGENET_STD
 
-from .models import AGPMILModel, ImageABMILModel
+from .models import AGPMILModel, ImageABMILModel, ImageMeanPoolMILModel
+from .contrastive import (
+    _mean_pool_leave_one_out_scores_from_features,
+    append_aux_features,
+    unpack_encoder_output,
+)
 from .gradcam import _get_cam_target_layer, compute_bag_gradcam
+
+
+def _mean_pool_leave_one_out_scores(
+    model: ImageMeanPoolMILModel,
+    images: torch.Tensor,
+    scales: torch.Tensor,
+    mask: Optional[torch.Tensor],
+    device: torch.device,
+    target_sign: float,
+) -> torch.Tensor:
+    with torch.no_grad():
+        encoder_output = model.encoder(
+            images.unsqueeze(0).to(device),
+            scales.unsqueeze(0).to(device),
+        )
+        embeds, aux = unpack_encoder_output(encoder_output)
+        instance_features = append_aux_features(embeds, aux)[0]
+        mask_batch = mask.unsqueeze(0) if mask is not None else None
+        scores = _mean_pool_leave_one_out_scores_from_features(
+            instance_features.unsqueeze(0),
+            model.classifier,
+            mask_batch,
+            torch.tensor([target_sign], device=device),
+        )
+
+    return scores[0].detach().cpu()
 
 
 def _denormalize_image(
@@ -71,6 +105,59 @@ def _save_cam_overlay(
         plt.savefig(save_path, dpi=200)
         plt.close()
     return overlay
+
+
+def _encode_combined_preview(image: np.ndarray) -> bytes:
+    image_array = np.asarray(image)
+    if image_array.ndim == 2:
+        image_array = np.repeat(image_array[:, :, None], 3, axis=2)
+    if image_array.shape[2] == 1:
+        image_array = np.repeat(image_array, 3, axis=2)
+    image_array = image_array[:, :, :3]
+    if image_array.dtype != np.uint8:
+        image_array = (np.clip(image_array, 0.0, 1.0) * 255).astype(np.uint8)
+    preview = Image.fromarray(image_array).resize((160, 160), Image.Resampling.BILINEAR)
+    with io.BytesIO() as buffer:
+        preview.save(buffer, format="JPEG", quality=88)
+        return buffer.getvalue()
+
+
+def save_combined_test_set_gradcam(
+    entries: list[dict[str, Any]],
+    output_path: str,
+) -> str:
+    if not entries:
+        raise ValueError("Cannot create a combined Grad-CAM figure without image entries")
+
+    image_size = 160
+    tile_width = image_size + 16
+    tile_height = image_size + 20
+    section_heading_height = 28
+    max_rows = 100
+    columns = min(len(entries), max(8, math.ceil(len(entries) / max_rows)))
+    rows = math.ceil(len(entries) / columns)
+    section_height = section_heading_height + rows * tile_height
+    canvas = Image.new("RGB", (columns * tile_width, 2 * section_height), "white")
+    draw = ImageDraw.Draw(canvas)
+    font = ImageFont.load_default()
+
+    for section_index, (heading, image_key) in enumerate(
+        (("Grad-CAM overlays", "overlay_preview"), ("Original images", "original_preview"))
+    ):
+        section_top = section_index * section_height
+        draw.text((8, section_top + 8), heading, fill="black", font=font)
+        for index, entry in enumerate(entries):
+            row, column = divmod(index, columns)
+            tile_left = column * tile_width
+            tile_top = section_top + section_heading_height + row * tile_height
+            draw.text((tile_left + 4, tile_top + 4), entry["title"], fill="black", font=font)
+            with Image.open(io.BytesIO(entry[image_key])) as preview:
+                canvas.paste(preview.convert("RGB"), (tile_left + 8, tile_top + 18))
+
+    output_path = os.path.abspath(output_path)
+    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    canvas.save(output_path, format="PNG")
+    return output_path
 
 
 def _zero_upper_left_cam(
@@ -123,6 +210,46 @@ def _nearest_real_embedding_matches(
     return indices, scores
 
 
+def _image_for_ssim(image: Any, size: int = 128) -> np.ndarray:
+    if torch.is_tensor(image):
+        rgb = _denormalize_image(image)
+    else:
+        rgb = np.asarray(image)
+        if rgb.ndim == 2:
+            rgb = np.repeat(rgb[..., None], 3, axis=2)
+        elif rgb.ndim == 3 and rgb.shape[-1] not in (1, 3, 4):
+            rgb = np.transpose(rgb, (1, 2, 0))
+        if rgb.shape[-1] == 1:
+            rgb = np.repeat(rgb, 3, axis=2)
+        rgb = rgb[..., :3].astype(np.float32)
+        if rgb.max(initial=0) > 1.0:
+            rgb /= 255.0
+    pil_image = Image.fromarray(np.rint(np.clip(rgb, 0.0, 1.0) * 255).astype(np.uint8))
+    resized = np.asarray(pil_image.resize((size, size), Image.Resampling.BILINEAR), dtype=np.float32) / 255.0
+    return (0.299 * resized[..., 0] + 0.587 * resized[..., 1] + 0.114 * resized[..., 2]).astype(np.float32)
+
+
+def _nearest_real_ssim_matches(
+    real_images: list[Any],
+    synthetic_images: list[Any],
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Find one real image neighbor per synthetic image by structural similarity."""
+    indices = np.full(len(synthetic_images), -1, dtype=np.int64)
+    scores = np.full(len(synthetic_images), np.nan, dtype=np.float64)
+    if not real_images or not synthetic_images:
+        return indices, scores
+    real_arrays = [_image_for_ssim(image) for image in real_images]
+    synthetic_arrays = [_image_for_ssim(image) for image in synthetic_images]
+    for synthetic_index, synthetic_image in enumerate(synthetic_arrays):
+        similarities = [
+            structural_similarity(real_image, synthetic_image, data_range=1.0)
+            for real_image in real_arrays
+        ]
+        indices[synthetic_index] = int(np.argmax(similarities))
+        scores[synthetic_index] = float(np.max(similarities))
+    return indices, scores
+
+
 def _save_diffusion_matched_image_figure(
     match_indices: np.ndarray,
     match_scores: np.ndarray,
@@ -131,8 +258,9 @@ def _save_diffusion_matched_image_figure(
     real_image_loader: Callable[[int], Any],
     synthetic_image_loader: Callable[[int], Any],
     output_path: str,
+    score_name: str = "Cosine similarity",
 ) -> Optional[str]:
-    """Show every valid cosine match side by side, in descending similarity."""
+    """Show every valid image match side by side, in descending score order."""
     matched = np.flatnonzero(match_indices >= 0)
     if not len(matched):
         return None
@@ -165,9 +293,9 @@ def _save_diffusion_matched_image_figure(
             real_ax.set_title(real_title, fontsize=8)
             synthetic_ax.set_title(
                 f"Synthetic no-niche\n{synthetic_info['exam_id']} / image {synthetic_info['image_number']}\n"
-                f"Cosine similarity: {match_scores[synthetic_index]:.4f}", fontsize=8,
+                f"{score_name}: {match_scores[synthetic_index]:.4f}", fontsize=8,
             )
-        fig.suptitle("Nearest real and synthetic no-niche image pairs", fontsize=12)
+        fig.suptitle(f"Nearest real and synthetic no-niche image pairs by {score_name}", fontsize=12)
         fig.tight_layout(rect=(0, 0, 1, 0.96))
         # Bound overview raster size; the single-page PDF keeps all panels readable when zoomed.
         fig.savefig(output_path, dpi=min(150, 4800 / max(width, height)))
@@ -187,6 +315,13 @@ def _attention_log_norm(weights: np.ndarray) -> LogNorm:
     if (finite == 0).any() or lower == upper:
         lower = max(lower / 10, np.finfo(float).tiny)
     return LogNorm(vmin=lower, vmax=upper)
+
+
+def _style_embedding_axes(ax) -> None:
+    ax.title.set_fontsize(14)
+    ax.xaxis.label.set_fontsize(12)
+    ax.yaxis.label.set_fontsize(12)
+    ax.tick_params(axis="both", labelsize=10)
 
 
 def _save_all_sample_projection(projection, rows, stem, extension, lower, upper, norm):
@@ -226,19 +361,25 @@ def _save_all_sample_projection(projection, rows, stem, extension, lower, upper,
                 ax.scatter(projection[selected, 0], projection[selected, 1], s=24, marker=marker,
                            c="tab:red" if label else "tab:blue", alpha=0.7, label=name)
         if with_attention and np.isfinite(attention).any():
-            fig.colorbar(ScalarMappable(norm=norm, cmap="viridis"), ax=ax,
-                         label="MIL attention weight (within exam, log scale)")
+            colorbar = fig.colorbar(
+                ScalarMappable(norm=norm, cmap="viridis"),
+                ax=ax,
+                label="MIL attention weight (within exam, log scale)",
+            )
+            colorbar.ax.tick_params(labelsize=9)
+            colorbar.set_label("MIL attention weight (within exam, log scale)", fontsize=11)
             if (attention == 0).any():
                 ax.text(0.01, 0.01, f"Zero attention shown at {norm.vmin:.1g}",
-                        transform=ax.transAxes, fontsize=8)
+                        transform=ax.transAxes, fontsize=10)
         ax.set(title="All samples: split, class and MIL attention" if with_attention else "All samples: training/testing and no-niche/niche",
                xlabel="t-SNE 1", ylabel="t-SNE 2", xlim=(lower[0], upper[0]), ylim=(lower[1], upper[1]))
+        _style_embedding_axes(ax)
         if with_attention:
-            ax.legend(handles=shape_legend, fontsize=8)
+            ax.legend(handles=shape_legend, fontsize=10)
             if (~np.isfinite(attention)).any():
-                ax.text(0.01, 0.05, "Gray markers: attention unavailable", transform=ax.transAxes, fontsize=8)
+                ax.text(0.01, 0.05, "Gray markers: attention unavailable", transform=ax.transAxes, fontsize=10)
         else:
-            ax.legend(fontsize=8)
+            ax.legend(fontsize=10)
         fig.tight_layout()
         suffix = "_all_samples_attention" if with_attention else "_all_samples"
         fig.savefig(stem + suffix + extension, dpi=200)
@@ -371,7 +512,8 @@ def save_diffusion_embedding_projection(
     ax.set_ylabel("t-SNE 2")
     ax.set_xlim(lower[0], upper[0])
     ax.set_ylim(lower[1], upper[1])
-    ax.legend(frameon=True)
+    _style_embedding_axes(ax)
+    ax.legend(frameon=True, fontsize=10)
     fig.tight_layout()
     fig.savefig(output_path, dpi=200)
 
@@ -383,7 +525,7 @@ def save_diffusion_embedding_projection(
             edgecolors="tab:green", linewidths=1.5, zorder=4,
             label=f"Nearest real by cosine ({len(highlighted)})",
         )
-        ax.legend(frameon=True)
+        ax.legend(frameon=True, fontsize=10)
     stem, extension = os.path.splitext(output_path)
     fig.savefig(stem + "_highlighted" + extension, dpi=200)
     if real_attention is not None and real_scatter is not None:
@@ -398,8 +540,11 @@ def save_diffusion_embedding_projection(
             synthetic_scatter.set_color("lightgray")
             synthetic_scatter.set_alpha(0.5)
         ax.set_title("Real no-niche MIL attention importance")
-        ax.legend(frameon=True)
-        fig.colorbar(real_scatter, ax=ax, label="MIL attention weight (within exam, log scale)")
+        _style_embedding_axes(ax)
+        ax.legend(frameon=True, fontsize=10)
+        colorbar = fig.colorbar(real_scatter, ax=ax, label="MIL attention weight (within exam, log scale)")
+        colorbar.ax.tick_params(labelsize=9)
+        colorbar.set_label("MIL attention weight (within exam, log scale)", fontsize=11)
         fig.savefig(stem + "_attention" + extension, dpi=200)
     plt.close(fig)
     if test_embeddings is not None:
@@ -413,7 +558,8 @@ def save_diffusion_embedding_projection(
         ax.set_ylabel("t-SNE 2")
         ax.set_xlim(lower[0], upper[0])
         ax.set_ylim(lower[1], upper[1])
-        ax.legend(frameon=True)
+        _style_embedding_axes(ax)
+        ax.legend(frameon=True, fontsize=10)
         fig.tight_layout()
         fig.savefig(stem + "_dataset_split" + extension, dpi=200)
         plt.close(fig)
@@ -470,6 +616,48 @@ def save_diffusion_embedding_projection(
         )
         if pairs_path is not None:
             print(f"[diffusion] Saved matched image-pair figure to {pairs_path} and {os.path.splitext(pairs_path)[0]}.pdf")
+        real_candidates = np.flatnonzero(real_no_niche)
+        synthetic_candidates = np.flatnonzero(synth_no_niche)
+        ssim_match_indices = np.full(len(synth_vectors), -1, dtype=np.int64)
+        ssim_match_scores = np.full(len(synth_vectors), np.nan, dtype=np.float64)
+        local_indices, local_scores = _nearest_real_ssim_matches(
+            [real_image_loader(int(index)) for index in real_candidates],
+            [synthetic_image_loader(int(index)) for index in synthetic_candidates],
+        )
+        valid_matches = local_indices >= 0
+        ssim_match_indices[synthetic_candidates[valid_matches]] = real_candidates[local_indices[valid_matches]]
+        ssim_match_scores[synthetic_candidates] = local_scores
+        ssim_matches_path = stem + "_nearest_real_ssim_matches.csv"
+        with open(ssim_matches_path, "w", newline="", encoding="utf-8") as handle:
+            writer = csv.DictWriter(handle, fieldnames=[
+                "synthetic_embedding_number", "synthetic_exam_id", "synthetic_image_number",
+                "real_embedding_number", "real_exam_id", "real_image_number", "real_dataset_index",
+                "ssim", "status",
+            ])
+            writer.writeheader()
+            for synthetic_index, (real_index, score) in enumerate(zip(ssim_match_indices, ssim_match_scores)):
+                synthetic_info = synthetic_metadata[synthetic_index] if synthetic_metadata is not None else {}
+                real_info = real_metadata[real_index] if real_metadata is not None and real_index >= 0 else {}
+                writer.writerow({
+                    "synthetic_embedding_number": synthetic_index + 1,
+                    "synthetic_exam_id": synthetic_info.get("exam_id", ""),
+                    "synthetic_image_number": synthetic_info.get("image_number", ""),
+                    "real_embedding_number": real_index + 1 if real_index >= 0 else "",
+                    "real_exam_id": real_info.get("exam_id", ""),
+                    "real_image_number": real_info.get("image_number", ""),
+                    "real_dataset_index": real_info.get("dataset_index", ""),
+                    "ssim": f"{score:.8f}" if real_index >= 0 else "",
+                    "status": "matched" if real_index >= 0 else (
+                        "excluded_niche" if not synth_no_niche[synthetic_index] else "no_real_no_niche_images"
+                    ),
+                })
+        ssim_pairs_path = _save_diffusion_matched_image_figure(
+            ssim_match_indices, ssim_match_scores, real_metadata, synthetic_metadata,
+            real_image_loader, synthetic_image_loader, stem + "_nearest_real_ssim_pairs.png",
+            score_name="SSIM",
+        )
+        if ssim_pairs_path is not None:
+            print(f"[diffusion] Saved SSIM-matched image pairs to {ssim_pairs_path} and {os.path.splitext(ssim_pairs_path)[0]}.pdf")
     return output_path
 
 
@@ -482,14 +670,26 @@ def visualize_top_bag_instances(
     num_pos: int = 2,
     num_neg: int = 2,
     gradcam_postprocess: bool = True,
+    all_test_data: bool = False,
+    combined_figure_entries: Optional[list[dict[str, Any]]] = None,
+    fold_number: Optional[int] = None,
 ) -> None:
     """Render CAM overlays, optionally zeroing the upper-left corner for positive labels.
 
     Keep the full image and spatial alignment; the zeroed corner spans 15% per dimension.
     Negative labels retain the full heatmap. Normalize all displayed CAMs.
     """
-    if not isinstance(model, (ImageABMILModel, AGPMILModel)):
-        print("Visualization skipped: model type does not expose ImageABMILModel interface.")
+    if combined_figure_entries is not None and not all_test_data:
+        raise ValueError("Combined Grad-CAM collection requires all_test_data=True")
+    if combined_figure_entries is not None and fold_number is None:
+        raise ValueError("fold_number is required when collecting a combined Grad-CAM figure")
+
+    if not isinstance(model, (ImageABMILModel, AGPMILModel, ImageMeanPoolMILModel)):
+        print("Visualization skipped: model type is not supported for Grad-CAM.")
+        return
+
+    if getattr(getattr(model, "encoder", None), "frozen_no_save", False):
+        print("Grad-CAM skipped: frozen encoder does not support gradient-based visualization.")
         return
 
     target_layer = _get_cam_target_layer(model)
@@ -497,6 +697,14 @@ def visualize_top_bag_instances(
         print("Visualization skipped: no suitable CAM target layer found.")
         return
 
+    is_mean_model = isinstance(model, ImageMeanPoolMILModel)
+    model_prefix = "mean" if is_mean_model else "agpmil"
+    if all_test_data and is_mean_model:
+        score_label = "leave_one_out_impact"
+    elif is_mean_model:
+        score_label = "instance_score"
+    else:
+        score_label = "attention"
     os.makedirs(output_dir, exist_ok=True)
     model.eval()
     records: list[dict[str, Any]] = []
@@ -554,20 +762,96 @@ def visualize_top_bag_instances(
         print("Visualization skipped: no records gathered from loader.")
         return
 
-    pos_records = [r for r in records if r["label"] >= 0.5]
-    neg_records = [r for r in records if r["label"] < 0.5]
-    pos_records = sorted(pos_records or records, key=lambda r: r["prob"], reverse=True)[:num_pos]
-    neg_records = sorted(neg_records or records, key=lambda r: r["prob"])[:num_neg]
-    selected = pos_records + neg_records
+    full_output_dir = os.path.join(output_dir, f"{model_prefix}_test_set_gradcam")
+    if all_test_data:
+        selected = records
+        os.makedirs(full_output_dir, exist_ok=True)
+        if is_mean_model:
+            print(
+                f"Generating Grad-CAM for all valid instances in {len(records)} test bags, "
+                f"ranked by leave-one-out impact under {full_output_dir}"
+            )
+        else:
+            print(
+                f"Generating Grad-CAM for all {len(records)} test bags and their valid instances "
+                f"under {full_output_dir}"
+            )
+    else:
+        pos_records = [r for r in records if r["label"] >= 0.5]
+        neg_records = [r for r in records if r["label"] < 0.5]
+        pos_records = sorted(pos_records or records, key=lambda r: r["prob"], reverse=True)[:num_pos]
+        neg_records = sorted(neg_records or records, key=lambda r: r["prob"])[:num_neg]
+        selected = pos_records + neg_records
 
     overlay_entries: list[dict[str, Any]] = []
+
+    def save_full_bag(entries: list[dict[str, Any]], bag_index: int) -> None:
+        if not entries:
+            return
+
+        score_path = os.path.join(full_output_dir, f"bag_{bag_index:05d}_instances.tsv")
+        with open(score_path, "w", encoding="utf-8") as handle:
+            handle.write(f"instance_index\tlabel\tbag_probability\tevidence\t{score_label}\n")
+            for entry in entries:
+                handle.write(
+                    f"{entry['instance_index']}\t{entry['label']}\t"
+                    f"{entry['bag_probability']:.8f}\t{entry['evidence']}\t"
+                    f"{entry['attention']:.8f}\n"
+                )
+
+        for entry in entries:
+            cam = entry["cam"]
+            if gradcam_postprocess and entry["label"] == 1:
+                cam = _zero_upper_left_cam(cam)
+            cam_max = cam.max()
+            if torch.isfinite(cam_max) and cam_max > 0:
+                cam = cam / cam_max
+            entry["overlay"] = _save_cam_overlay(entry["image"], cam)
+
+        if combined_figure_entries is not None:
+            for entry in entries:
+                combined_figure_entries.append(
+                    {
+                        "overlay_preview": _encode_combined_preview(entry["overlay"]),
+                        "original_preview": _encode_combined_preview(np.flipud(entry["image"])),
+                        "title": (
+                            f"Fold {fold_number} | Bag {bag_index} | "
+                            f"Rank {entry['instance_rank']}"
+                        ),
+                    }
+                )
+
+        page_size = 4
+        page_entries = entries[:page_size]
+        fig, axes = plt.subplots(
+            1,
+            len(page_entries) * 2,
+            figsize=(8 * len(page_entries), 4),
+            squeeze=False,
+        )
+        overlay_axes = axes[0, :len(page_entries)]
+        original_axes = axes[0, len(page_entries):]
+        for entry, overlay_ax, original_ax in zip(page_entries, overlay_axes, original_axes):
+            overlay_ax.imshow(entry["overlay"])
+            overlay_ax.set_title(f"Grad-CAM | {entry['title']}", fontsize=10)
+            overlay_ax.axis("off")
+            original_ax.imshow(np.flipud(entry["image"]))
+            original_ax.set_title(f"Original | {entry['title']}", fontsize=10)
+            original_ax.axis("off")
+        plt.tight_layout()
+        page_path = os.path.join(
+            full_output_dir,
+            f"bag_{bag_index:05d}_page_001.png",
+        )
+        fig.savefig(page_path, dpi=200)
+        plt.close(fig)
 
     for bag_idx, record in enumerate(selected, start=1):
         valid_indices = torch.arange(record["images"].size(0))
         if record["mask"] is not None:
             mask_flat = record["mask"].view(-1).to(dtype=torch.bool)
             valid_indices = torch.nonzero(mask_flat, as_tuple=False).view(-1)
-        if valid_indices.numel() == 0 or top_k <= 0:
+        if valid_indices.numel() == 0 or (not all_test_data and top_k <= 0):
             continue
         target_sign = 1.0 if record["label"] >= 0.5 else -1.0
         cams, bag_logit, inst_scores = compute_bag_gradcam(
@@ -583,18 +867,39 @@ def visualize_top_bag_instances(
         # GP attention is stochastic even in eval mode. Use this pass for both
         # instance selection and the probability printed next to its heatmaps.
         record["prob"] = float(torch.sigmoid(bag_logit).item())
-        if inst_scores is None:
+        if all_test_data and is_mean_model:
+            inst_scores = _mean_pool_leave_one_out_scores(
+                model,
+                record["images"],
+                record["scales"],
+                record["mask"],
+                device,
+                target_sign,
+            )
+        elif inst_scores is None:
             inst_scores = record["inst_prob"]
         if inst_scores is None:
             inst_scores = torch.ones(record["images"].size(0))
         inst_scores = inst_scores.reshape(-1)
-        k = min(top_k, valid_indices.numel())
+        select_all_instances = all_test_data and not is_mean_model
+        k = (
+            valid_indices.numel()
+            if select_all_instances
+            else min(top_k, valid_indices.numel())
+        )
         if k <= 0:
             continue
-        valid_scores = inst_scores[valid_indices]
-        top_local = torch.topk(valid_scores, k=k).indices
-        top_indices = valid_indices[top_local].cpu().tolist()
+        if select_all_instances:
+            top_indices = valid_indices.cpu().tolist()
+        elif all_test_data and is_mean_model:
+            ranked_local = torch.argsort(inst_scores[valid_indices], descending=True)
+            top_indices = valid_indices[ranked_local].cpu().tolist()
+        else:
+            valid_scores = inst_scores[valid_indices]
+            top_local = torch.topk(valid_scores, k=k).indices
+            top_indices = valid_indices[top_local].cpu().tolist()
 
+        bag_overlay_entries = []
         for rank, inst_idx in enumerate(top_indices, start=1):
             img_tensor = record["images"][inst_idx]
             target_sign = 1.0 if record["label"] >= 0.5 else -1.0
@@ -602,8 +907,12 @@ def visualize_top_bag_instances(
             attention_value = float(inst_scores[int(inst_idx)].detach().cpu().item())
             cam = cams[inst_idx]
             denorm = _denormalize_image(img_tensor.clone())
-            title = f"label={int(record['label'])} prob={record['prob']:.3f} {evidence_name} top{rank}"
-            overlay_entries.append(
+            instance_label = f"instance{rank}" if all_test_data else f"top{rank}"
+            title = (
+                f"label={int(record['label'])} prob={record['prob']:.3f} "
+                f"{evidence_name} {instance_label}"
+            )
+            bag_overlay_entries.append(
                 {
                     "bag_rank": bag_idx,
                     "instance_rank": rank,
@@ -617,13 +926,17 @@ def visualize_top_bag_instances(
                     "title": title,
                 }
             )
+        if all_test_data:
+            save_full_bag(bag_overlay_entries, bag_idx)
+        else:
+            overlay_entries.extend(bag_overlay_entries)
 
     if overlay_entries:
-        attention_path = os.path.join(output_dir, "agpmil_top_instances_attention.txt")
+        attention_path = os.path.join(output_dir, f"{model_prefix}_top_instances_{score_label}.txt")
         with open(attention_path, "w", encoding="utf-8") as handle:
             handle.write(
                 "bag_rank\tinstance_rank\tinstance_index\tlabel\tbag_probability\t"
-                "evidence\tattention\n"
+                f"evidence\t{score_label}\n"
             )
             for entry in overlay_entries:
                 handle.write(
@@ -635,7 +948,7 @@ def visualize_top_bag_instances(
                     f"{entry['evidence']}\t"
                     f"{entry['attention']:.8f}\n"
                 )
-        print(f"Grad-CAM selection attention values saved to {attention_path}")
+        print(f"Grad-CAM selection {score_label} values saved to {attention_path}")
 
         for entry in overlay_entries:
             cam = entry["cam"]
@@ -660,7 +973,7 @@ def visualize_top_bag_instances(
             ax.set_title(entry["title"], fontsize=12)
             ax.axis("off")
         plt.tight_layout()
-        summary_path = os.path.join(output_dir, "agpmil_top_instances.png")
+        summary_path = os.path.join(output_dir, f"{model_prefix}_top_instances.png")
         plt.savefig(summary_path, dpi=200)
         plt.close(fig)
         print(f"Combined visualization saved to {summary_path}")
@@ -677,7 +990,7 @@ def visualize_top_bag_instances(
             ax.set_title(entry["title"], fontsize=12)
             ax.axis("off")
         plt.tight_layout()
-        raw_summary_path = os.path.join(output_dir, "agpmil_top_instances_no_gradcam.png")
+        raw_summary_path = os.path.join(output_dir, f"{model_prefix}_top_instances_no_gradcam.png")
         plt.savefig(raw_summary_path, dpi=200)
         plt.close(raw_fig)
         print(f"Visualization without GradCAM saved to {raw_summary_path}")

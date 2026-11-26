@@ -42,16 +42,22 @@ def main(argv=None):
                     help="Focal-style hard-sample weighting gamma for binary classification; 0 recovers BCE")
     parser.add_argument("--hard-sample-min-weight", dest="hard_sample_min_weight", type=float, default=0.0,
                     help="Minimum hard-sample weight for binary classification examples")
+    parser.add_argument("--class-weighting", choices=("none", "balanced"), default="none",
+                    help="Weight binary classification by inverse training-exam frequency (balanced); default none")
     parser.add_argument("--l1-lambda", dest="l1_lambda", type=float, default=0.0,
                     help="L1 regularization strength applied during training (0 disables it)")
     parser.add_argument("--depth-loss-weight", dest="depth_loss_weight", type=float, default=0.0,
                     help="Auxiliary regression loss weight for pre/post residual-myometrium depth (0 disables it)")
     parser.add_argument("--classify-by-depth-threshold", dest="classify_by_depth_threshold", action="store_true",
-                    help="Use pre-OP as positive; for post-OP, use depth > threshold as positive and depth <= threshold as negative",
+                    help="Use pre-OP as positive; keep post-OP as negative only with finite niche depth <= threshold, otherwise exclude the post-OP exam",
                     default=False)
     parser.add_argument("--classify-by-depth-and-timepoint", dest="classify_by_depth_and_timepoint", action="store_true",
                     help="Train on the asymmetric pre-OP/post-OP depth objective plus an auxiliary pre/post timepoint classification target",
                     default=False)
+    parser.add_argument("--classify-by-excel-column", metavar="COLUMN", default=None,
+                    help="Filter post-OP exams using a 0/1 column in Complete_final and --excel-filter-missing; by default keep 0 as negative and exclude 1; pre-OP stays positive")
+    parser.add_argument("--excel-filter-missing", choices=("strict", "depth-threshold", "depth-threshold-required"), default="strict",
+                    help="strict (default): exclude missing Excel values; depth-threshold: use depth only for missing values; depth-threshold-required: exclude missing values and use depth for every remaining post-OP exam, regardless of 0/1")
     parser.add_argument("--depth-classification-threshold", dest="depth_classification_threshold", type=float, default=2.0,
                     help="Depth threshold in mm for depth-threshold classification modes")
     parser.add_argument("--depth-classification-gray-zone-upper", dest="depth_classification_gray_zone_upper",
@@ -72,6 +78,8 @@ def main(argv=None):
                     help="Comma-separated list of MIL models to run")
     parser.add_argument("--checkpoint-root", dest="checkpoint_root", type=str, default="runs_new",
                     help="Root directory for saving checkpoints, metrics, and visualizations")
+    parser.add_argument("--run-name", dest="run_name", type=str, default=None,
+                    help="Suffix to append to the model output directory name, e.g. agpmil_change")
     parser.add_argument("--encoder", "--encoder-type", dest="encoder_type", type=str, default="efficientnet",
                     help="Instance encoder to use: efficientnet or dinov3")
     parser.add_argument("--encoder-kwargs", dest="encoder_kwargs_json", type=str, default=None,
@@ -100,8 +108,13 @@ def main(argv=None):
                     help="Weight for adversarial domain classifier loss; 0 disables domain-invariant training")
     parser.add_argument("--instance-domain-adversarial-weight", dest="instance_domain_adversarial_weight", type=float, default=0.0,
                     help="Weight for instance-level adversarial domain classifier loss; 0 disables it")
+    parser.add_argument("--synthetic-domain-adversarial-weight", dest="synthetic_domain_adversarial_weight", type=float, default=0.0,
+                    help="Weight for class-conditioned adversarial real-vs-synthetic loss; 0 disables it")
     parser.add_argument("--eval-only", dest="eval_only", action="store_true",
-                    help="Skip training and only evaluate saved fold checkpoints", default=False)
+                    help="Skip training, evaluate saved fold checkpoints, and generate full-test-set Grad-CAMs where supported",
+                    default=False)
+    parser.add_argument("--eval-only-combined-gradcam", dest="eval_only_combined_gradcam_dir", metavar="DIR",
+                    help="Write one combined Grad-CAM contact sheet per fold and supported model under DIR; requires --eval-only")
     parser.add_argument("--gradcam-postprocess", action=BooleanOptionalAction, default=True,
                     help="For positive labels only, zero the upper-left 15% by 15% corner of Grad-CAM; negative heatmaps stay unmasked (default: enabled)")
     parser.add_argument("--run-suite", dest="run_suite", action="store_true",
@@ -124,7 +137,7 @@ def main(argv=None):
                     help="Downsample each training fold once to the minority classification class count",
                     default=False)
     parser.add_argument("--enable-diffusion-balancing", dest="enable_diffusion_balancing", action="store_true",
-                    help="Train a Stable Diffusion 1.5 LoRA alongside MIL and synthesize top-attention minority-class bags",
+                    help="Train a Stable Diffusion 1.5 LoRA alongside MIL and synthesize minority-class bags from high-impact instances",
                     default=False)
     parser.add_argument("--diffusion-base-model", dest="diffusion_base_model", type=str, default=DEFAULT_DIFFUSION_BASE_MODEL,
                     help="Stable Diffusion base model used for LoRA fine-tuning")
@@ -135,9 +148,9 @@ def main(argv=None):
     parser.add_argument("--diffusion-resume-lora-path", dest="diffusion_resume_lora_path", type=str, default=None,
                     help="Optional existing LoRA directory or safetensors file to load before training")
     parser.add_argument("--diffusion-refresh-interval", dest="diffusion_refresh_interval", type=int, default=10,
-                    help="Refresh top MIL-attention source instances every N epochs")
-    parser.add_argument("--diffusion-top-instances-per-class", dest="diffusion_top_instances_per_class", type=int, default=64,
-                    help="Number of highest-attention source instances retained per class")
+                    help="Refresh high-importance MIL source instances every N epochs")
+    parser.add_argument("--diffusion-top-instances-per-class", dest="diffusion_top_instances_per_class", type=int, default=512,
+                    help="Number of highest-scoring source instances retained per class")
     parser.add_argument("--diffusion-train-steps-per-epoch", dest="diffusion_train_steps_per_epoch", type=int, default=300,
                     help="SD1.5 LoRA optimization steps to run before each MIL epoch")
     parser.add_argument("--diffusion-train-batch-size", dest="diffusion_train_batch_size", type=int, default=1,
@@ -148,6 +161,8 @@ def main(argv=None):
                     help="Square image size used by SD1.5 LoRA training and generation")
     parser.add_argument("--diffusion-inference-steps", dest="diffusion_inference_steps", type=int, default=40,
                     help="Diffusion inference steps for generated balancing images")
+    parser.add_argument("--diffusion-postprocess", dest="diffusion_postprocess", action=BooleanOptionalAction, default=True,
+                    help="Detect and blacken generated ultrasound background; use --no-diffusion-postprocess to disable")
     parser.add_argument("--diffusion-guidance-scale", dest="diffusion_guidance_scale", type=float, default=7.0,
                     help="Classifier-free guidance scale for generated balancing images")
     parser.add_argument("--diffusion-lora-rank", dest="diffusion_lora_rank", type=int, default=4,
@@ -158,7 +173,7 @@ def main(argv=None):
                     help="Number of generated images placed in each synthetic MIL bag")
     parser.add_argument("--diffusion-attention-source", "--diffusion-lora-source", dest="diffusion_attention_source", type=str, default="train",
                     choices=("healthy", "train"),
-                    help="Dataset used for MIL attention scoring and SD1.5 LoRA training")
+                    help="Dataset used for MIL instance scoring and SD1.5 LoRA training")
     parser.add_argument("--filter-rmt", dest="filter_rmt", action="store_true",
                     help="Filter out patients with post-OP RMT not greater than pre-OP RMT",
                     default=False)
@@ -168,6 +183,23 @@ def main(argv=None):
                     help="Write the filtered workbook and exit before training/evaluation",
                     default=False)
     args = parser.parse_args(argv)
+    if args.eval_only_combined_gradcam_dir is not None:
+        if not args.eval_only:
+            parser.error("--eval-only-combined-gradcam requires --eval-only")
+        if not args.eval_only_combined_gradcam_dir.strip():
+            parser.error("--eval-only-combined-gradcam requires a non-empty directory")
+        args.eval_only_combined_gradcam_dir = args.eval_only_combined_gradcam_dir.strip()
+    if args.run_name is not None and not args.run_name.strip():
+        parser.error("--run-name requires a non-empty name")
+    if args.run_name is not None:
+        args.run_name = args.run_name.strip()
+    if args.classify_by_excel_column is not None:
+        if not args.classify_by_excel_column.strip():
+            parser.error("--classify-by-excel-column requires a non-empty column name")
+        if args.classify_by_depth_threshold or args.classify_by_depth_and_timepoint:
+            parser.error("--classify-by-excel-column cannot be combined with depth classification modes")
+    elif args.excel_filter_missing != "strict":
+        parser.error(f"--excel-filter-missing {args.excel_filter_missing} requires --classify-by-excel-column")
     if not (0.0 <= args.label_smoothing < 1.0):
         raise ValueError(f"label_smoothing must be in [0, 1), got {args.label_smoothing}")
     if args.learning_rate <= 0.0:
@@ -229,6 +261,15 @@ def main(argv=None):
     if args.instance_domain_adversarial_weight < 0.0:
         raise ValueError(
             f"instance_domain_adversarial_weight must be non-negative, got {args.instance_domain_adversarial_weight}"
+        )
+    if not np.isfinite(args.synthetic_domain_adversarial_weight) or args.synthetic_domain_adversarial_weight < 0.0:
+        raise ValueError(
+            "synthetic_domain_adversarial_weight must be non-negative, "
+            f"got {args.synthetic_domain_adversarial_weight}"
+        )
+    if args.synthetic_domain_adversarial_weight > 0.0 and not args.enable_diffusion_balancing:
+        raise ValueError(
+            "--synthetic-domain-adversarial-weight requires --enable-diffusion-balancing"
         )
     if (args.domain_adversarial_weight > 0.0 or args.instance_domain_adversarial_weight > 0.0) and not (
         args.fill_underrepresented_with_healthy or args.concat_healthy_to_train
@@ -342,6 +383,8 @@ def main(argv=None):
         classification_target = "depth_timepoint"
     elif args.classify_by_depth_threshold:
         classification_target = "depth_threshold"
+    elif args.classify_by_excel_column is not None:
+        classification_target = "excel_column"
     timepoint_loss_weight = args.timepoint_loss_weight if args.classify_by_depth_and_timepoint else 0.0
 
     primary_dataset = UltrasoundDataset(
@@ -359,6 +402,8 @@ def main(argv=None):
         augment_mode=augment_mode,
         filter_rmt=args.filter_rmt,
         classification_target=classification_target,
+        classification_excel_column=args.classify_by_excel_column,
+        excel_filter_missing=args.excel_filter_missing,
         depth_classification_threshold=args.depth_classification_threshold,
         depth_classification_gray_zone_upper=args.depth_classification_gray_zone_upper,
         gray_area_loss_weight=args.gray_area_loss_weight,
@@ -409,6 +454,8 @@ def main(argv=None):
             fixed_scale_std=0.00184067376403848,
             augment_mode=augment_mode,
             classification_target=classification_target,
+            classification_excel_column=args.classify_by_excel_column,
+            excel_filter_missing=args.excel_filter_missing,
             depth_classification_threshold=args.depth_classification_threshold,
             depth_classification_gray_zone_upper=args.depth_classification_gray_zone_upper,
             gray_area_loss_weight=args.gray_area_loss_weight,
@@ -419,7 +466,7 @@ def main(argv=None):
         if args.concat_healthy_to_train:
             print("Healthy train concat requested, but no healthy files were found.")
         if args.enable_diffusion_balancing and args.diffusion_attention_source == "healthy":
-            print("Diffusion healthy attention source requested, but no healthy files were found.")
+            print("Diffusion healthy source requested, but no healthy files were found.")
         needs_empty_healthy_dataset = (
             args.fill_underrepresented_with_healthy
             or args.concat_healthy_to_train
@@ -440,6 +487,8 @@ def main(argv=None):
                 fixed_scale_std=0.00184067376403848,
                 augment_mode=augment_mode,
                 classification_target=classification_target,
+                classification_excel_column=args.classify_by_excel_column,
+                excel_filter_missing=args.excel_filter_missing,
                 depth_classification_threshold=args.depth_classification_threshold,
                 depth_classification_gray_zone_upper=args.depth_classification_gray_zone_upper,
                 gray_area_loss_weight=args.gray_area_loss_weight,
@@ -469,6 +518,7 @@ def main(argv=None):
             device=device,
             model_names=model_list,
             output_root=args.checkpoint_root,
+            run_name=args.run_name,
             num_epochs=100,
             batch_size=args.batch_size,
             num_workers=0,
@@ -481,6 +531,7 @@ def main(argv=None):
             min_learning_rate=args.min_learning_rate,
             hard_sample_gamma=args.hard_sample_gamma,
             hard_sample_min_weight=args.hard_sample_min_weight,
+            class_weighting=args.class_weighting,
             l1_lambda=args.l1_lambda,
             depth_loss_weight=args.depth_loss_weight,
             timepoint_loss_weight=timepoint_loss_weight,
@@ -494,7 +545,9 @@ def main(argv=None):
             concat_healthy_to_train=args.concat_healthy_to_train,
             healthy_sample_weight=args.healthy_sample_weight,
             eval_only=args.eval_only,
+            eval_only_combined_gradcam_dir=args.eval_only_combined_gradcam_dir,
             gradcam_postprocess=args.gradcam_postprocess,
+            diffusion_postprocess=args.diffusion_postprocess,
             agp_eval_sample_indices=agp_eval_sample_indices,
             agp_mean_type=args.agp_mean_type,
             agp_post_activation=args.agp_post_activation,
@@ -505,6 +558,7 @@ def main(argv=None):
             contrastive_temperature=args.contrastive_temperature,
             domain_adversarial_weight=args.domain_adversarial_weight,
             instance_domain_adversarial_weight=args.instance_domain_adversarial_weight,
+            synthetic_domain_adversarial_weight=args.synthetic_domain_adversarial_weight,
             enable_diffusion_balancing=args.enable_diffusion_balancing,
             diffusion_base_model=args.diffusion_base_model,
             diffusion_prompt=args.diffusion_prompt,
@@ -534,6 +588,7 @@ def main(argv=None):
             base_dataset=all_dataset,
             device=device,
             output_root=args.checkpoint_root,
+            run_name=args.run_name,
             num_epochs=100,
             batch_size=args.batch_size,
             num_workers=0,
@@ -546,6 +601,7 @@ def main(argv=None):
             min_learning_rate=args.min_learning_rate,
             hard_sample_gamma=args.hard_sample_gamma,
             hard_sample_min_weight=args.hard_sample_min_weight,
+            class_weighting=args.class_weighting,
             l1_lambda=args.l1_lambda,
             depth_loss_weight=args.depth_loss_weight,
             timepoint_loss_weight=timepoint_loss_weight,
@@ -560,7 +616,9 @@ def main(argv=None):
             concat_healthy_to_train=args.concat_healthy_to_train,
             healthy_sample_weight=args.healthy_sample_weight,
             eval_only=args.eval_only,
+            eval_only_combined_gradcam_dir=args.eval_only_combined_gradcam_dir,
             gradcam_postprocess=args.gradcam_postprocess,
+            diffusion_postprocess=args.diffusion_postprocess,
             agp_eval_sample_indices=agp_eval_sample_indices,
             agp_mean_type=args.agp_mean_type,
             agp_post_activation=args.agp_post_activation,
@@ -571,6 +629,7 @@ def main(argv=None):
             contrastive_temperature=args.contrastive_temperature,
             domain_adversarial_weight=args.domain_adversarial_weight,
             instance_domain_adversarial_weight=args.instance_domain_adversarial_weight,
+            synthetic_domain_adversarial_weight=args.synthetic_domain_adversarial_weight,
             enable_diffusion_balancing=args.enable_diffusion_balancing,
             diffusion_base_model=args.diffusion_base_model,
             diffusion_prompt=args.diffusion_prompt,

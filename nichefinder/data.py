@@ -253,6 +253,8 @@ class UltrasoundDataset(Dataset):
         depth_classification_threshold=2.0,
         depth_classification_gray_zone_upper=None,
         gray_area_loss_weight=1.0,
+        classification_excel_column=None,
+        excel_filter_missing="strict",
     ):
         self.transform = transform
         self.data = []
@@ -263,12 +265,22 @@ class UltrasoundDataset(Dataset):
         self.positive_depth_count = 0
         self.negative_depth_count = 0
         self.processor = processor
-        valid_classification_targets = {"pre_post", "depth_threshold", "depth_timepoint"}
+        valid_classification_targets = {"pre_post", "depth_threshold", "depth_timepoint", "excel_column"}
         if classification_target not in valid_classification_targets:
             raise ValueError(
                 f"classification_target must be one of {valid_classification_targets}, got {classification_target}"
             )
         self.classification_target = classification_target
+        self.classification_excel_column = classification_excel_column
+        if excel_filter_missing not in {"strict", "depth-threshold", "depth-threshold-required"}:
+            raise ValueError(
+                "excel_filter_missing must be 'strict', 'depth-threshold', or 'depth-threshold-required'"
+            )
+        self.excel_filter_missing = excel_filter_missing
+        if self.classification_target == "excel_column" and (
+            not isinstance(classification_excel_column, str) or not classification_excel_column.strip()
+        ):
+            raise ValueError("classification_excel_column is required for excel_column classification")
         self.depth_classification_threshold = float(depth_classification_threshold)
         self.depth_classification_gray_zone_upper = (
             None
@@ -303,19 +315,25 @@ class UltrasoundDataset(Dataset):
         self._fallback_to_tensor = transforms.ToTensor()
         self._fallback_normalize = transforms.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD)
         df = pd.read_excel(excel_path, sheet_name="Complete_final")
+        excel_niche_flags = None
+        if self.classification_target == "excel_column":
+            if self.classification_excel_column not in df.columns:
+                raise ValueError(
+                    f"Classification column {self.classification_excel_column!r} not found in Complete_final"
+                )
+            raw_flags = df[self.classification_excel_column].replace(r"^\s*$", np.nan, regex=True)
+            excel_niche_flags = pd.to_numeric(raw_flags, errors="coerce")
+            invalid_flags = raw_flags.notna() & ~excel_niche_flags.isin([0, 1])
+            if invalid_flags.any():
+                raise ValueError(
+                    f"Classification column {self.classification_excel_column!r} must contain only 0/1 "
+                    f"or missing values; found {int(invalid_flags.sum())} invalid rows"
+                )
         df['PatientenID'] = df['PatientenID'].apply(
             lambda x: str(int(x)) if isinstance(x, float) and x.is_integer() else str(x)
         )
-        df["depth_pre_OP"] = df["Nischentiefe vor OP Kalkulation"].combine_first(
-            df["Nischentiefe vor OP mit KM in mm"]
-        ).combine_first(
-            df["Nischentiefe vor OP ohne KM in mm"]
-        ).apply(lambda x: pd.to_numeric(x, errors='coerce'))
-        df["depth_post_OP"] = df["Nischentiefe nach OP Kalkulation"].combine_first(
-            df["Nischentiefe mit KM nach OP in mm"]
-        ).combine_first(
-            df["Nischentiefe nach OP ohne KM in mm"]
-        ).apply(lambda x: pd.to_numeric(x, errors='coerce'))
+        df["depth_pre_OP"] = df["Nischentiefe vor OP"]
+        df["depth_post_OP"] = df["Nischentiefe nach OP"]
         patient_df = df.drop_duplicates(subset="PatientenID", keep="first").copy()
         if filter_rmt == True:
             keep_rmt_after_filter = (
@@ -353,6 +371,10 @@ class UltrasoundDataset(Dataset):
         label_uncertainty_by_patient_date = {}
         label_disagreement_entropy_by_patient_date = {}
         missing_depth_target_count = 0
+        excluded_missing_post_depth_count = 0
+        excluded_excel_niche_count = 0
+        missing_excel_flag_count = 0
+        retained_excel_fallback_count = 0
         gray_zone_depth_target_count = 0
         depths_pre = []
         depths_post = []
@@ -360,9 +382,8 @@ class UltrasoundDataset(Dataset):
 
         def post_op_depth_threshold_label_mask_and_borderline(depth_value):
             depth_float = float(depth_value)
-            if depth_float > self.depth_classification_threshold:
+            if not math.isfinite(depth_float) or depth_float > self.depth_classification_threshold:
                 return None
-            #    return 1, 1.0, 1.0, False, 0.0, 0.0
             return 0, 1.0, 1.0, False, 0.0, 0.0
 
         for file_path in file_paths:
@@ -383,7 +404,24 @@ class UltrasoundDataset(Dataset):
                     post_depth = patient_row["depth_post_OP"]
                     date_obj = datetime.strptime(date_str, "%Y-%m-%d")
                     if date_obj > op_date:
-                        depths_post.append(post_depth)
+                        if self.classification_target == "excel_column":
+                            niche_flag = excel_niche_flags.loc[patient_row.name]
+                            missing_flag = pd.isna(niche_flag)
+                            require_depth = self.excel_filter_missing == "depth-threshold-required"
+                            if missing_flag:
+                                missing_excel_flag_count += 1
+                                if self.excel_filter_missing != "depth-threshold":
+                                    continue
+                            elif not require_depth and int(niche_flag) == 1:
+                                excluded_excel_niche_count += 1
+                                continue
+                            if missing_flag or require_depth:
+                                if pd.isna(post_depth) or not math.isfinite(float(post_depth)):
+                                    continue
+                                if post_op_depth_threshold_label_mask_and_borderline(post_depth) is None:
+                                    continue
+                                if missing_flag:
+                                    retained_excel_fallback_count += 1
                         depth_for_label = post_depth
                         timepoint_label = 0
                         classification_mask = 1.0
@@ -394,6 +432,8 @@ class UltrasoundDataset(Dataset):
                         if self.classification_target in {"depth_threshold", "depth_timepoint"}:
                             threshold_result = post_op_depth_threshold_label_mask_and_borderline(depth_for_label)
                             if threshold_result is None:
+                                if not math.isfinite(float(depth_for_label)):
+                                    excluded_missing_post_depth_count += 1
                                 continue
                             (
                                 label,
@@ -408,6 +448,7 @@ class UltrasoundDataset(Dataset):
                             is_borderline_depth = bool(is_gray_zone)
                         else:
                             label = timepoint_label
+                        depths_post.append(post_depth)
                         labels_by_patient_date[(patient_id, date_str)] = label
                         depth_by_patient_date[(patient_id, date_str)] = depth_for_label
                         timepoint_by_patient_date[(patient_id, date_str)] = timepoint_label
@@ -438,7 +479,11 @@ class UltrasoundDataset(Dataset):
                         label_uncertainty_by_patient_date[(patient_id, date_str)] = label_uncertainty
                         label_disagreement_entropy_by_patient_date[(patient_id, date_str)] = label_disagreement_entropy
                 elif "Healthy" in file_path:
-                    if self.classification_target in {"depth_threshold", "depth_timepoint"}:
+                    if self.classification_target == "excel_column":
+                        label = 0
+                        classification_mask = 0.0
+                        classification_eval_mask = 0.0
+                    elif self.classification_target in {"depth_threshold", "depth_timepoint"}:
                         missing_depth_target_count += 1
                         label = 0
                         classification_mask = 0.0
@@ -531,13 +576,42 @@ class UltrasoundDataset(Dataset):
             for (patient_id, date_str), entropy in label_disagreement_entropy_by_patient_date.items()
             if (patient_id, date_str) in labels_by_patient_date
         }
+        if self.classification_target == "excel_column":
+            post_op_rule = (
+                f"Excel column {self.classification_excel_column!r} is present (0 or 1) and "
+                f"finite post-OP depth <= {self.depth_classification_threshold:g}."
+                if self.excel_filter_missing == "depth-threshold-required"
+                else f"Excel column {self.classification_excel_column!r} is 0; "
+                "1 means niche remains and excludes the post-OP exam."
+            )
+            print(
+                f"{self.dataset_type.capitalize()} classification target: "
+                "pre-OP is positive; post-OP is negative only when "
+                f"{post_op_rule}"
+            )
+            missing_policy = (
+                "exclude post-OP exams"
+                if self.excel_filter_missing != "depth-threshold"
+                else f"keep only finite post-OP depth <= {self.depth_classification_threshold:g}"
+            )
+            print(f"Missing Excel values ({self.excel_filter_missing}): {missing_policy}.")
+            print(
+                f"Excluded {excluded_excel_niche_count} post-OP files with niche flag 1; "
+                f"{missing_excel_flag_count} post-OP files had missing flags "
+                f"({retained_excel_fallback_count} retained by depth fallback)."
+            )
         if self.classification_target in {"depth_threshold", "depth_timepoint"}:
             print(
                 f"{self.dataset_type.capitalize()} classification target: "
-                "pre-OP is positive; post-OP "
-                f"depth > {self.depth_classification_threshold:g} is positive, "
-                f"post-OP depth <= {self.depth_classification_threshold:g} is negative."
+                "pre-OP is positive; post-OP is negative only with finite "
+                f"Nischentiefe <= {self.depth_classification_threshold:g}; "
+                "missing/non-finite or above-threshold post-OP depth excludes the exam."
             )
+            if excluded_missing_post_depth_count:
+                print(
+                    f"Excluded {excluded_missing_post_depth_count} post-OP files "
+                    "without usable Nischentiefe."
+                )
             if self.classification_target == "depth_timepoint":
                 print(
                     f"{self.dataset_type.capitalize()} auxiliary classification target: "
@@ -1602,6 +1676,7 @@ class ExamBagDataset(Dataset):
             "depth": depth_tensor,
             "depth_mask": depth_mask_tensor,
             "domain": torch.tensor(self.domain_label, dtype=torch.float32),
+            "is_synthetic": torch.tensor(0.0, dtype=torch.float32),
             "sample_weight": torch.tensor(
                 self.sample_weight * classification_mask_value * uncertainty_weight,
                 dtype=torch.float32,
