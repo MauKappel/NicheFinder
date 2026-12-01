@@ -6,18 +6,7 @@ import torch.nn as nn
 
 import torch.nn.functional as F
 
-from typing import Optional, Union, Dict, Tuple, Any
-
-
-def balanced_binary_class_weights(class_counts) -> Tuple[float, float]:
-    """Inverse-frequency weights, with unit weights if either class is absent."""
-    n0, n1 = (int(class_counts.get(label, 0)) for label in (0, 1))
-    if n0 < 0 or n1 < 0:
-        raise ValueError("Class counts must be non-negative")
-    if n0 == 0 or n1 == 0:
-        return (1.0, 1.0)
-    total = n0 + n1
-    return (total / (2.0 * n0), total / (2.0 * n1))
+from typing import Optional
 
 
 class HardSampleWeightedBCEWithLogitsLoss(nn.Module):
@@ -29,7 +18,6 @@ class HardSampleWeightedBCEWithLogitsLoss(nn.Module):
         min_weight: float = 0.0,
         reduction: str = "mean",
         pos_weight=None,
-        class_weights=None,
     ) -> None:
         super().__init__()
         if gamma < 0.0:
@@ -46,18 +34,6 @@ class HardSampleWeightedBCEWithLogitsLoss(nn.Module):
         else:
             weight_tensor = None
         self.register_buffer("_pos_weight", weight_tensor, persistent=False)
-        # Recomputed from the training fold; keep existing checkpoint keys compatible.
-        self.register_buffer("class_weights", None, persistent=False)
-        self.set_class_weights(class_weights)
-
-    def set_class_weights(self, class_weights) -> None:
-        if class_weights is None:
-            self.class_weights = None
-            return
-        weights = torch.as_tensor(class_weights, dtype=torch.float32).detach().clone()
-        if weights.shape != (2,) or not torch.isfinite(weights).all() or (weights <= 0).any():
-            raise ValueError("class_weights must contain two finite positive weights for labels 0 and 1")
-        self.class_weights = weights
 
     def forward(self, input: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
         target = target.to(dtype=input.dtype)
@@ -76,9 +52,6 @@ class HardSampleWeightedBCEWithLogitsLoss(nn.Module):
         if self.min_weight > 0.0:
             hard_weight = hard_weight.clamp_min(self.min_weight)
         loss = bce * hard_weight
-        if self.class_weights is not None:
-            weights = self.class_weights.to(device=input.device, dtype=input.dtype)
-            loss = loss * ((1.0 - target) * weights[0] + target * weights[1])
         if self.reduction == "mean":
             return loss.mean()
         if self.reduction == "sum":
@@ -105,7 +78,6 @@ def _weighted_hard_bce_with_logits(
     min_weight: float = 0.0,
     sample_weight: Optional[torch.Tensor] = None,
     pos_weight: Optional[torch.Tensor] = None,
-    class_weights: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     targets = targets.to(device=logits.device, dtype=logits.dtype)
     if targets.shape != logits.shape:
@@ -129,10 +101,6 @@ def _weighted_hard_bce_with_logits(
         if min_weight > 0.0:
             hard_weight = hard_weight.clamp_min(float(min_weight))
         loss = loss * hard_weight
-
-    if class_weights is not None:
-        class_weights = class_weights.to(device=logits.device, dtype=logits.dtype)
-        loss = loss * ((1.0 - targets) * class_weights[0] + targets * class_weights[1])
 
     weights = _prepare_sample_weight(sample_weight, logits)
     if weights is None:

@@ -22,7 +22,7 @@ except Exception:
     PEFT_AVAILABLE = False
 
 DEFAULT_DIFFUSION_BASE_MODEL = "runwayml/stable-diffusion-v1-5"
-DEFAULT_DIFFUSION_PROMPT = "medical uterine ultrasound scan grayscale"
+DEFAULT_DIFFUSION_PROMPT = "medical healthy uterine ultrasound scan grayscale on uniform black background"
 DEFAULT_DIFFUSION_CACHE_DIR = "/loctmp/kam39793/image_ml/data/diffusers_cache"
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)

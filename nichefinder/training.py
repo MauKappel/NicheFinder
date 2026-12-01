@@ -64,7 +64,6 @@ class AMPTrainer(Trainer):
         amp_dtype: torch.dtype = torch.float16,
         grad_scaler: Optional[GradScaler] = None,
         gradient_accumulation_steps: int = 1,
-        l1_lambda: float = 0.0,
         lr_scheduler=None,
         epoch_begin_callback=None,
         train_end_callback=None,
@@ -78,9 +77,6 @@ class AMPTrainer(Trainer):
         if gradient_accumulation_steps < 1:
             raise ValueError("gradient_accumulation_steps must be >= 1")
         self.grad_accum_steps = int(gradient_accumulation_steps)
-        if l1_lambda < 0:
-            raise ValueError("l1_lambda must be non-negative")
-        self.l1_lambda = float(l1_lambda)
         self.lr_scheduler = lr_scheduler
         self.epoch_begin_callback = epoch_begin_callback
         self.train_end_callback = train_end_callback
@@ -261,11 +257,6 @@ class AMPTrainer(Trainer):
                             loss_dict["timepoint_loss"] = timepoint_loss
                             if "loss" in loss_dict:
                                 loss_dict["loss"] = loss_dict["loss"] + timepoint_loss
-                if is_train and self.l1_lambda > 0.0:
-                    l1_term = sum(
-                        param.abs().sum() for param in self.model.parameters() if param.requires_grad
-                    )
-                    loss_dict["l1_reg"] = self.l1_lambda * l1_term
 
                 if "loss" in loss_dict:
                     loss_value = loss_dict["loss"]
@@ -283,8 +274,6 @@ class AMPTrainer(Trainer):
                     include_in_backward = "loss" not in loss_dict
                     if loss_name == "loss":
                         include_in_backward = False
-                    elif loss_name == "l1_reg":
-                        include_in_backward = True
                     elif (
                         self.annealing_scheduler_dict is not None
                         and loss_name in self.annealing_scheduler_dict

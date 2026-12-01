@@ -23,7 +23,6 @@ from .visualization import save_combined_test_set_gradcam, visualize_top_bag_ins
 from .models import AGPMILModel, ImageABMILModel, ImageClamSBModel, ImageMaxPoolMILModel, ImageMeanPoolMILModel, TransformerABMILModel
 from .training import AMPTrainer, LogitBinaryAccuracy
 from .checkpoints import load_fold_checkpoint
-from .losses import HardSampleWeightedBCEWithLogitsLoss, balanced_binary_class_weights
 
 
 def _validate_learning_rate_config(learning_rate: float, min_learning_rate: float) -> None:
@@ -53,7 +52,6 @@ def run_abmil_pipeline(
     embed_weight_decay: float = 1e-4,
     inspect_gradients: bool = False,
     label_smoothing: float = 0.05,
-    l1_lambda: float = 0.0,
     learning_rate: float = 1e-3,
     min_learning_rate: float = 0.0,
     gradcam_postprocess: bool = True,
@@ -139,7 +137,6 @@ def run_abmil_pipeline(
             amp_dtype=torch.bfloat16,
             grad_scaler=fold_scaler,
             gradient_accumulation_steps=4,
-            l1_lambda=l1_lambda,
             lr_scheduler=lr_scheduler,
             save_model_snapshots=not _model_uses_no_save_encoder(model),
         )
@@ -442,21 +439,6 @@ def _save_json(path: str, payload: Dict[str, Any]) -> None:
         json.dump(payload, f, indent=2)
 
 
-def _load_json(path: str) -> Optional[Dict[str, Any]]:
-    if not os.path.isfile(path):
-        return None
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            payload = json.load(f)
-    except (OSError, json.JSONDecodeError) as exc:
-        print(f"Could not load existing JSON at {path}: {exc}")
-        return None
-    if not isinstance(payload, dict):
-        print(f"Ignoring existing JSON at {path}: expected an object")
-        return None
-    return payload
-
-
 def _safe_torch_save(obj: Any, path: str) -> bool:
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp_path = f"{path}.tmp"
@@ -713,26 +695,6 @@ def _classification_labels_for_epoch_balance(dataset: Dataset) -> list[Optional[
     return [_classification_label_for_dataset_index(dataset, idx) for idx in range(len(dataset))]
 
 
-def _configure_class_weighting(model: nn.Module, dataset: Dataset) -> Dict[str, Any]:
-    counts = {0: 0, 1: 0}
-    for label in _classification_labels_for_epoch_balance(dataset):
-        if label is None:
-            continue
-        if label not in counts:
-            raise ValueError(f"Balanced class weighting requires binary labels, got {label}")
-        counts[label] += 1
-    weights = balanced_binary_class_weights(counts)
-    weight_tensor = torch.tensor(weights, dtype=torch.float32)
-    if "classification_class_weights" not in model._buffers:
-        model.register_buffer("classification_class_weights", weight_tensor, persistent=False)
-    else:
-        model.classification_class_weights = weight_tensor.to(model.classification_class_weights.device)
-    for module in model.modules():
-        if isinstance(module, HardSampleWeightedBCEWithLogitsLoss):
-            module.set_class_weights(model.classification_class_weights)
-    return {"mode": "balanced", "class_counts": counts, "class_weights": list(weights)}
-
-
 def _balance_fold_indices(
     fold_indices: np.ndarray,
     labels: np.ndarray,
@@ -806,15 +768,11 @@ def run_model_crossval(
     min_learning_rate: float = 0.0,
     hard_sample_gamma: float = 2.0,
     hard_sample_min_weight: float = 0.0,
-    l1_lambda: float = 0.0,
     depth_loss_weight: float = 0.0,
     timepoint_loss_weight: float = 0.0,
     scale_reg_weight: float = 0.0,
     balance_train_classes_per_epoch: bool = False,
     balance_train_classes_fold: bool = False,
-    uncertainty_curriculum: bool = False,
-    uncertainty_curriculum_epochs: int = 8,
-    uncertainty_curriculum_start_weight: float = 0.0,
     healthy_dataset: Optional[UltrasoundDataset] = None,
     fill_underrepresented_with_healthy: bool = False,
     concat_healthy_to_train: bool = False,
@@ -848,18 +806,14 @@ def run_model_crossval(
     diffusion_lora_alpha: int = 4,
     diffusion_synthetic_instances_per_exam: int = 4,
     diffusion_attention_source: str = "healthy",
-    resume_existing: bool = False,
     gradcam_postprocess: bool = True,
     diffusion_postprocess: bool = True,
-    class_weighting: str = "none",
     run_name: Optional[str] = None,
     eval_only_combined_gradcam_dir: Optional[str] = None,
 ) -> Dict[str, Any]:
     _validate_learning_rate_config(learning_rate, min_learning_rate)
     if eval_only_combined_gradcam_dir is not None and not eval_only:
         raise ValueError("eval_only_combined_gradcam_dir requires eval_only=True")
-    if class_weighting not in {"none", "balanced"}:
-        raise ValueError("class_weighting must be 'none' or 'balanced'")
     if not np.isfinite(synthetic_domain_adversarial_weight) or synthetic_domain_adversarial_weight < 0.0:
         raise ValueError(
             "synthetic_domain_adversarial_weight must be finite and non-negative, "
@@ -921,17 +875,6 @@ def run_model_crossval(
         metrics_path = os.path.join(fold_dir, "metrics.json")
         predictions_path = os.path.join(fold_dir, "predictions.json")
         ckpt_path = os.path.join(fold_dir, "model.pt")
-        if resume_existing and not eval_only:
-            existing_fold_metric = _load_json(metrics_path)
-            existing_predictions = _load_json(predictions_path)
-            if existing_fold_metric is not None and existing_predictions is not None:
-                existing_fold_metric.setdefault("fold", fold)
-                fold_metrics.append(existing_fold_metric)
-                print(f"[{model_name}] Fold {fold}: found existing metrics at {metrics_path}; skipping training/evaluation.")
-                continue
-        reuse_checkpoint = resume_existing and os.path.isfile(ckpt_path)
-        if reuse_checkpoint:
-            print(f"[{model_name}] Fold {fold}: reusing checkpoint {ckpt_path} and evaluating only.")
 
         fold_train_val_idx = train_val_idx
         if balance_train_classes_fold:
@@ -968,9 +911,6 @@ def run_model_crossval(
             base_dataset,
             train_exams,
             label_map,
-            uncertainty_curriculum=uncertainty_curriculum,
-            uncertainty_curriculum_epochs=uncertainty_curriculum_epochs,
-            uncertainty_curriculum_start_weight=uncertainty_curriculum_start_weight,
         )
         _set_dataset_phase(train_dataset, "train")
         test_dataset = ExamBagDataset(base_dataset, test_exams, label_map)
@@ -994,9 +934,6 @@ def run_model_crossval(
                 domain_label=1.0,
                 sample_weight=healthy_sample_weight,
                 classification_mask_override=1.0,
-                uncertainty_curriculum=uncertainty_curriculum,
-                uncertainty_curriculum_epochs=uncertainty_curriculum_epochs,
-                uncertainty_curriculum_start_weight=uncertainty_curriculum_start_weight,
             )
             _set_dataset_phase(healthy_train_dataset, "train")
             for exam_id in healthy_train_dataset.exam_ids:
@@ -1134,13 +1071,6 @@ def run_model_crossval(
             num_workers=num_workers,
         )
         eval_loader = build_exam_dataloader(test_dataset, batch_size=batch_size, shuffle=False, num_workers=num_workers)
-        if uncertainty_curriculum:
-            print(
-                f"[{model_name}] Fold {fold}: uncertainty curriculum enabled | "
-                f"gray-area loss weight ramps from {uncertainty_curriculum_start_weight:g} "
-                f"to {getattr(base_dataset, 'gray_area_loss_weight', 1.0):g} "
-                f"over {uncertainty_curriculum_epochs} epochs"
-            )
 
         model = _create_mil_model(
             model_name=model_name,
@@ -1161,25 +1091,6 @@ def run_model_crossval(
             instance_domain_adversarial_weight=instance_domain_adversarial_weight,
             synthetic_domain_adversarial_weight=synthetic_domain_adversarial_weight,
         )
-        class_weighting_info = None
-
-        def _update_class_weighting(dataset: Dataset) -> None:
-            nonlocal class_weighting_info
-            if class_weighting != "balanced":
-                return
-            info = _configure_class_weighting(model, dataset)
-            if info != class_weighting_info:
-                print(
-                    f"[{model_name}] Fold {fold}: balanced class weighting | "
-                    f"training exam counts {info['class_counts']} | "
-                    f"weights [0, 1] = {info['class_weights']}"
-                )
-                if not all(info["class_counts"].values()):
-                    print("Only one or no valid training classes; using unit class weights.")
-                _save_json(os.path.join(fold_dir, "class_weighting.json"), info)
-            class_weighting_info = info
-
-        _update_class_weighting(train_dataset_for_loader)
         model.to(device)
         if isinstance(model, AGPMILModel):
             model.set_eval_agp_sample_indices(agp_eval_sample_indices)
@@ -1190,7 +1101,7 @@ def run_model_crossval(
         if same_patient_contrastive and hasattr(model, "contrastive_pair_figure_path"):
             model.contrastive_pair_figure_path = os.path.join(fold_dir, "contrastive_pairs.png")
 
-        if not eval_only and not reuse_checkpoint:
+        if not eval_only:
             trainable_params = filter(lambda p: p.requires_grad, model.parameters())
             optimizer = torch.optim.AdamW(trainable_params, lr=learning_rate, weight_decay=0.1)
             lr_scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
@@ -1236,7 +1147,6 @@ def run_model_crossval(
                     lora_rank=diffusion_lora_rank,
                     lora_alpha=diffusion_lora_alpha,
                     synthetic_instances_per_exam=diffusion_synthetic_instances_per_exam,
-                    generate_per_epoch=4,
                     random_seed=random_seed + fold * 1009,
                     postprocess_images=diffusion_postprocess,
                 )
@@ -1292,7 +1202,6 @@ def run_model_crossval(
                             f"[diffusion] Fold {fold} epoch {epoch}: added {len(diffusion_synthetic_dataset)} "
                             f"synthetic exams to training only | train counts {dict(final_label_counts)}"
                         )
-                    _update_class_weighting(loader_dataset)
                     return _make_train_loader(loader_dataset, epoch_seed_offset=epoch)
 
                 def _diffusion_train_end(_trainer: AMPTrainer):
@@ -1344,7 +1253,6 @@ def run_model_crossval(
                 amp_dtype=torch.bfloat16,
                 grad_scaler=fold_scaler,
                 gradient_accumulation_steps=4,
-                l1_lambda=l1_lambda,
                 lr_scheduler=lr_scheduler,
                 epoch_begin_callback=epoch_begin_callback,
                 train_end_callback=train_end_callback,
@@ -1663,15 +1571,11 @@ def run_model_suite(
     min_learning_rate: float = 0.0,
     hard_sample_gamma: float = 2.0,
     hard_sample_min_weight: float = 0.0,
-    l1_lambda: float = 0.0,
     depth_loss_weight: float = 0.0,
     timepoint_loss_weight: float = 0.0,
     scale_reg_weight: float = 0.0,
     balance_train_classes_per_epoch: bool = False,
     balance_train_classes_fold: bool = False,
-    uncertainty_curriculum: bool = False,
-    uncertainty_curriculum_epochs: int = 8,
-    uncertainty_curriculum_start_weight: float = 0.0,
     fill_underrepresented_with_healthy: bool = False,
     concat_healthy_to_train: bool = False,
     healthy_sample_weight: float = 1.0,
@@ -1704,10 +1608,8 @@ def run_model_suite(
     diffusion_lora_alpha: int = 4,
     diffusion_synthetic_instances_per_exam: int = 4,
     diffusion_attention_source: str = "healthy",
-    resume_existing: bool = False,
     gradcam_postprocess: bool = True,
     diffusion_postprocess: bool = True,
-    class_weighting: str = "none",
     run_name: Optional[str] = None,
     eval_only_combined_gradcam_dir: Optional[str] = None,
 ) -> Dict[str, Any]:
@@ -1715,14 +1617,6 @@ def run_model_suite(
         raise ValueError("eval_only_combined_gradcam_dir requires eval_only=True")
     suite_results: Dict[str, Any] = {}
     for model_name in model_names:
-        model_result_path = os.path.join(_model_output_dir(output_root, model_name, run_name), "results.json")
-        if resume_existing and not eval_only:
-            existing_model_result = _load_json(model_result_path)
-            if existing_model_result is not None:
-                suite_results[model_name] = existing_model_result
-                print(f"[suite] {model_name}: found existing results at {model_result_path}; skipping method.")
-                continue
-
         result = run_model_crossval(
             model_name=model_name,
             base_dataset=base_dataset,
@@ -1741,16 +1635,11 @@ def run_model_suite(
             min_learning_rate=min_learning_rate,
             hard_sample_gamma=hard_sample_gamma,
             hard_sample_min_weight=hard_sample_min_weight,
-            class_weighting=class_weighting,
-            l1_lambda=l1_lambda,
             depth_loss_weight=depth_loss_weight,
             timepoint_loss_weight=timepoint_loss_weight,
             scale_reg_weight=scale_reg_weight,
             balance_train_classes_per_epoch=balance_train_classes_per_epoch,
             balance_train_classes_fold=balance_train_classes_fold,
-            uncertainty_curriculum=uncertainty_curriculum,
-            uncertainty_curriculum_epochs=uncertainty_curriculum_epochs,
-            uncertainty_curriculum_start_weight=uncertainty_curriculum_start_weight,
             healthy_dataset=healthy_dataset,
             fill_underrepresented_with_healthy=fill_underrepresented_with_healthy,
             concat_healthy_to_train=concat_healthy_to_train,
@@ -1787,7 +1676,6 @@ def run_model_suite(
             diffusion_lora_alpha=diffusion_lora_alpha,
             diffusion_synthetic_instances_per_exam=diffusion_synthetic_instances_per_exam,
             diffusion_attention_source=diffusion_attention_source,
-            resume_existing=resume_existing,
         )
         suite_results[model_name] = result
     _save_json(os.path.join(output_root, "suite_results.json"), suite_results)

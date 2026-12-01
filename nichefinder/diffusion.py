@@ -365,15 +365,15 @@ def _save_generated_epoch_images(
         return
     epoch_dir = os.path.join(output_dir, f"epoch_{epoch:03d}")
     os.makedirs(epoch_dir, exist_ok=True)
-    for idx, image in enumerate(images[:4], start=1):
+    for idx, image in enumerate(images[:10], start=1):
         ImageOps.flip(image).save(os.path.join(epoch_dir, f"generated_epoch_{epoch:03d}_{idx}.png"))
 
-    cols = 4
+    cols = 10
     fig, axes = plt.subplots(1, cols, figsize=(cols * 3, 3))
     axes_arr = np.array(axes, dtype=object).reshape(-1)
     for ax in axes_arr:
         ax.axis("off")
-    for ax, image in zip(axes_arr, images[:4]):
+    for ax, image in zip(axes_arr, images[:10]):
         ax.imshow(np.flipud(np.asarray(image)))
         ax.axis("off")
     plt.tight_layout()
@@ -607,8 +607,6 @@ class DynamicSyntheticExamDataset(Dataset):
         item["is_synthetic"] = torch.tensor(1.0, dtype=torch.float32)
         if "sample_weight" not in item:
             item["sample_weight"] = torch.tensor(1.0, dtype=torch.float32)
-        if "uncertainty_weight" not in item:
-            item["uncertainty_weight"] = torch.tensor(1.0, dtype=torch.float32)
         item.pop("exam_id", None)
         item.pop("patient_id", None)
         return item
@@ -657,7 +655,7 @@ class StableDiffusionMILBalancer:
         lora_rank: int = 4,
         lora_alpha: int = 4,
         synthetic_instances_per_exam: int = 4,
-        generate_per_epoch: int = 4,
+        generate_per_epoch: int = 10,
         random_seed: int = 42,
         postprocess_images: bool = True,
     ) -> None:
@@ -1022,7 +1020,6 @@ class StableDiffusionMILBalancer:
                         "depth_mask": torch.tensor(0.0, dtype=torch.float32),
                         "domain": torch.tensor(0.0, dtype=torch.float32),
                         "sample_weight": torch.tensor(1.0, dtype=torch.float32),
-                        "uncertainty_weight": torch.tensor(1.0, dtype=torch.float32),
                         "contrastive_patient": torch.tensor([DynamicSyntheticExamDataset.hash_code(patient_id)], dtype=torch.long),
                         "contrastive_exam": torch.tensor([DynamicSyntheticExamDataset.hash_code(exam_id)], dtype=torch.long),
                     }
@@ -1041,7 +1038,7 @@ class StableDiffusionMILBalancer:
             labels = deficit_labels or list(self.base_label_counts.keys())
         label = int(labels[0])
         images = self.generate_images_for_label(label, self.generate_per_epoch, epoch)
-        _save_generated_epoch_images(images[:4], self.output_dir, epoch)
+        _save_generated_epoch_images(images[:10], self.output_dir, epoch)
 
     def save_final_generated_images(self, synthetic_items: list[dict[str, Any]]) -> Optional[str]:
         """Archive every image in the last synthetic training set by exam ID."""

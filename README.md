@@ -83,12 +83,6 @@ and at or below the threshold. Exams with missing, non-numeric, non-finite, or
 above-threshold post-operation depth are excluded; pre-operation examinations
 are positive.
 
-The weights are reported in the log and saved in each fold's
-`class_weighting.json`. Equal class counts produce unit weights. If either class
-is absent, unit weights are used and the loader reports this. With diffusion
-balancing, weights are updated when synthetic training exams are added. To use
-class weighting with ordinary BCE, also pass `--hard-sample-gamma 0`.
-
 ### Common options
 
 | Option | Description |

@@ -288,7 +288,6 @@ class ImageABMILModel(MILModel):
                     gamma=self.hard_sample_gamma,
                     min_weight=self.hard_sample_min_weight,
                     sample_weight=sample_weight,
-                    class_weights=getattr(self, "classification_class_weights", None),
                 )
                 losses["sample_weighted_bag_loss"] = weighted_bag_loss
                 losses[primary_key] = weighted_bag_loss
@@ -756,7 +755,6 @@ class ImageMeanPoolMILModel(MILModel):
             gamma=self.hard_sample_gamma,
             min_weight=self.hard_sample_min_weight,
             sample_weight=sample_weight,
-            class_weights=getattr(self, "classification_class_weights", None),
         )
         losses = {"loss": crit_loss}
 
@@ -1312,7 +1310,6 @@ class AGPMILModel(MILModel):
                 gamma=self.hard_sample_gamma,
                 min_weight=self.hard_sample_min_weight,
                 sample_weight=sample_weight,
-                class_weights=getattr(self, "classification_class_weights", None),
             )
         elif self.num_classes > 2:
             target = Y.long()
@@ -1324,7 +1321,6 @@ class AGPMILModel(MILModel):
                 logits_samples.squeeze(-1).float(),
                 target.float(),
                 sample_weight=sample_weight,
-                class_weights=getattr(self, "classification_class_weights", None),
             )
 
         kl_term = (self.kl_factor / self.num_training_points) * kl

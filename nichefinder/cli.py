@@ -42,10 +42,6 @@ def main(argv=None):
                     help="Focal-style hard-sample weighting gamma for binary classification; 0 recovers BCE")
     parser.add_argument("--hard-sample-min-weight", dest="hard_sample_min_weight", type=float, default=0.0,
                     help="Minimum hard-sample weight for binary classification examples")
-    parser.add_argument("--class-weighting", choices=("none", "balanced"), default="none",
-                    help="Weight binary classification by inverse training-exam frequency (balanced); default none")
-    parser.add_argument("--l1-lambda", dest="l1_lambda", type=float, default=0.0,
-                    help="L1 regularization strength applied during training (0 disables it)")
     parser.add_argument("--depth-loss-weight", dest="depth_loss_weight", type=float, default=0.0,
                     help="Auxiliary regression loss weight for pre/post residual-myometrium depth (0 disables it)")
     parser.add_argument("--classify-by-depth-threshold", dest="classify_by_depth_threshold", action="store_true",
@@ -63,15 +59,6 @@ def main(argv=None):
     parser.add_argument("--depth-classification-gray-zone-upper", dest="depth_classification_gray_zone_upper",
                     type=float, default=None,
                     help="Optional upper bound for post-OP borderline depth reporting; with threshold 2 and upper 3, post-OP depths in (2, 3) train normally and are flagged as borderline")
-    parser.add_argument("--gray-area-loss-weight", dest="gray_area_loss_weight", type=float, default=1.0,
-                    help="Minimum classification loss weight for post-OP gray-area samples near the threshold; 1 disables uncertainty weighting")
-    parser.add_argument("--uncertainty-curriculum", dest="uncertainty_curriculum", action="store_true",
-                    help="Ramp uncertain gray-area sample weights from a low start value toward --gray-area-loss-weight over early epochs",
-                    default=False)
-    parser.add_argument("--uncertainty-curriculum-epochs", dest="uncertainty_curriculum_epochs", type=int, default=8,
-                    help="Number of epochs used to ramp uncertain gray-area sample weights")
-    parser.add_argument("--uncertainty-curriculum-start-weight", dest="uncertainty_curriculum_start_weight", type=float, default=0.0,
-                    help="Initial minimum loss weight for maximally uncertain gray-area samples when --uncertainty-curriculum is enabled")
     parser.add_argument("--timepoint-loss-weight", dest="timepoint_loss_weight", type=float, default=1.0,
                     help="Auxiliary timepoint classification loss weight for --classify-by-depth-and-timepoint")
     parser.add_argument("--models", dest="model_list", type=str, default="abmil,clam_sb,transformerabmil,mean,max,agpmil",
@@ -116,12 +103,9 @@ def main(argv=None):
     parser.add_argument("--eval-only-combined-gradcam", dest="eval_only_combined_gradcam_dir", metavar="DIR",
                     help="Write one combined Grad-CAM contact sheet per fold and supported model under DIR; requires --eval-only")
     parser.add_argument("--gradcam-postprocess", action=BooleanOptionalAction, default=True,
-                    help="For positive labels only, zero the upper-left 15% by 15% corner of Grad-CAM; negative heatmaps stay unmasked (default: enabled)")
+                    help="For positive labels only, zero the upper-left 15%% by 15%% corner of Grad-CAM; negative heatmaps stay unmasked (default: enabled)")
     parser.add_argument("--run-suite", dest="run_suite", action="store_true",
                     help="Run the full MIL model suite; omitted to skip any training/eval", default=False)
-    parser.add_argument("--resume-suite", dest="resume_suite", action="store_true",
-                    help="With --run-suite, skip methods with results.json and folds with metrics.json",
-                    default=False)
     parser.add_argument("--fill-underrepresented-with-healthy", dest="fill_underrepresented_with_healthy", action="store_true",
                     help="Sample healthy_dataset exams into supervised training each epoch until label 0 reaches the majority train count",
                     default=False)
@@ -216,8 +200,6 @@ def main(argv=None):
         raise ValueError(f"hard_sample_gamma must be non-negative, got {args.hard_sample_gamma}")
     if not (0.0 <= args.hard_sample_min_weight <= 1.0):
         raise ValueError(f"hard_sample_min_weight must be in [0, 1], got {args.hard_sample_min_weight}")
-    if args.l1_lambda < 0:
-        raise ValueError(f"l1_lambda must be non-negative, got {args.l1_lambda}")
     if args.depth_loss_weight < 0.0:
         raise ValueError(f"depth_loss_weight must be non-negative, got {args.depth_loss_weight}")
     if args.timepoint_loss_weight < 0.0:
@@ -238,18 +220,6 @@ def main(argv=None):
                 f"depth_classification_threshold ({args.depth_classification_threshold:g}), "
                 f"got {args.depth_classification_gray_zone_upper:g}"
             )
-    if not (0.0 <= args.gray_area_loss_weight <= 1.0):
-        raise ValueError(f"gray_area_loss_weight must be in [0, 1], got {args.gray_area_loss_weight}")
-    if args.uncertainty_curriculum_epochs < 1:
-        raise ValueError(
-            "uncertainty_curriculum_epochs must be positive, "
-            f"got {args.uncertainty_curriculum_epochs}"
-        )
-    if not (0.0 <= args.uncertainty_curriculum_start_weight <= 1.0):
-        raise ValueError(
-            "uncertainty_curriculum_start_weight must be in [0, 1], "
-            f"got {args.uncertainty_curriculum_start_weight}"
-        )
     if args.contrastive_loss_weight < 0.0:
         raise ValueError(f"contrastive_loss_weight must be non-negative, got {args.contrastive_loss_weight}")
     if args.contrastive_topk < 1:
@@ -406,7 +376,6 @@ def main(argv=None):
         excel_filter_missing=args.excel_filter_missing,
         depth_classification_threshold=args.depth_classification_threshold,
         depth_classification_gray_zone_upper=args.depth_classification_gray_zone_upper,
-        gray_area_loss_weight=args.gray_area_loss_weight,
     )
 
     all_dataset = primary_dataset
@@ -458,7 +427,6 @@ def main(argv=None):
             excel_filter_missing=args.excel_filter_missing,
             depth_classification_threshold=args.depth_classification_threshold,
             depth_classification_gray_zone_upper=args.depth_classification_gray_zone_upper,
-            gray_area_loss_weight=args.gray_area_loss_weight,
         )
     else:
         if args.fill_underrepresented_with_healthy:
@@ -491,7 +459,6 @@ def main(argv=None):
                 excel_filter_missing=args.excel_filter_missing,
                 depth_classification_threshold=args.depth_classification_threshold,
                 depth_classification_gray_zone_upper=args.depth_classification_gray_zone_upper,
-                gray_area_loss_weight=args.gray_area_loss_weight,
             )
         else:
             healthy_dataset = None
@@ -531,16 +498,11 @@ def main(argv=None):
             min_learning_rate=args.min_learning_rate,
             hard_sample_gamma=args.hard_sample_gamma,
             hard_sample_min_weight=args.hard_sample_min_weight,
-            class_weighting=args.class_weighting,
-            l1_lambda=args.l1_lambda,
             depth_loss_weight=args.depth_loss_weight,
             timepoint_loss_weight=timepoint_loss_weight,
             scale_reg_weight=0.0,
             balance_train_classes_per_epoch=args.balance_train_classes_per_epoch,
             balance_train_classes_fold=args.balance_train_classes_fold,
-            uncertainty_curriculum=args.uncertainty_curriculum,
-            uncertainty_curriculum_epochs=args.uncertainty_curriculum_epochs,
-            uncertainty_curriculum_start_weight=args.uncertainty_curriculum_start_weight,
             fill_underrepresented_with_healthy=args.fill_underrepresented_with_healthy,
             concat_healthy_to_train=args.concat_healthy_to_train,
             healthy_sample_weight=args.healthy_sample_weight,
@@ -576,7 +538,6 @@ def main(argv=None):
             diffusion_lora_alpha=args.diffusion_lora_alpha,
             diffusion_synthetic_instances_per_exam=args.diffusion_synthetic_instances_per_exam,
             diffusion_attention_source=args.diffusion_attention_source,
-            resume_existing=args.resume_suite,
         )
     else:
         if not model_list:
@@ -601,17 +562,12 @@ def main(argv=None):
             min_learning_rate=args.min_learning_rate,
             hard_sample_gamma=args.hard_sample_gamma,
             hard_sample_min_weight=args.hard_sample_min_weight,
-            class_weighting=args.class_weighting,
-            l1_lambda=args.l1_lambda,
             depth_loss_weight=args.depth_loss_weight,
             timepoint_loss_weight=timepoint_loss_weight,
             scale_reg_weight=0.0,
             balance_train_classes_per_epoch=args.balance_train_classes_per_epoch,
             balance_train_classes_fold=args.balance_train_classes_fold,
             healthy_dataset=healthy_dataset,
-            uncertainty_curriculum=args.uncertainty_curriculum,
-            uncertainty_curriculum_epochs=args.uncertainty_curriculum_epochs,
-            uncertainty_curriculum_start_weight=args.uncertainty_curriculum_start_weight,
             fill_underrepresented_with_healthy=args.fill_underrepresented_with_healthy,
             concat_healthy_to_train=args.concat_healthy_to_train,
             healthy_sample_weight=args.healthy_sample_weight,

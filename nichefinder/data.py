@@ -252,7 +252,6 @@ class UltrasoundDataset(Dataset):
         classification_target="pre_post",
         depth_classification_threshold=2.0,
         depth_classification_gray_zone_upper=None,
-        gray_area_loss_weight=1.0,
         classification_excel_column=None,
         excel_filter_missing="strict",
     ):
@@ -287,7 +286,6 @@ class UltrasoundDataset(Dataset):
             if depth_classification_gray_zone_upper is None
             else float(depth_classification_gray_zone_upper)
         )
-        self.gray_area_loss_weight = float(gray_area_loss_weight)
         if (
             self.depth_classification_gray_zone_upper is not None
             and self.depth_classification_gray_zone_upper <= self.depth_classification_threshold
@@ -297,8 +295,6 @@ class UltrasoundDataset(Dataset):
                 f"depth_classification_threshold ({self.depth_classification_threshold:g}), "
                 f"got {self.depth_classification_gray_zone_upper:g}"
             )
-        if not (0.0 <= self.gray_area_loss_weight <= 1.0):
-            raise ValueError(f"gray_area_loss_weight must be in [0, 1], got {self.gray_area_loss_weight}")
         valid_modes = {"always", "train_only", "never"}
         if augment_mode not in valid_modes:
             raise ValueError(f"augment_mode must be one of {valid_modes}, got {augment_mode}")
@@ -1519,9 +1515,6 @@ class ExamBagDataset(Dataset):
         domain_label: float = 0.0,
         sample_weight: float = 1.0,
         classification_mask_override: Optional[float] = None,
-        uncertainty_curriculum: bool = False,
-        uncertainty_curriculum_epochs: int = 8,
-        uncertainty_curriculum_start_weight: float = 0.0,
     ):
         self.base_dataset = base_dataset
         self.label_map = label_map or {0: 0, 1: 1, 2: 2}
@@ -1534,15 +1527,6 @@ class ExamBagDataset(Dataset):
         self.classification_mask_override = (
             None if classification_mask_override is None else float(classification_mask_override)
         )
-        self.uncertainty_curriculum = bool(uncertainty_curriculum)
-        self.uncertainty_curriculum_epochs = int(max(1, uncertainty_curriculum_epochs))
-        self.uncertainty_curriculum_start_weight = float(uncertainty_curriculum_start_weight)
-        if not (0.0 <= self.uncertainty_curriculum_start_weight <= 1.0):
-            raise ValueError(
-                "uncertainty_curriculum_start_weight must be in [0, 1], "
-                f"got {self.uncertainty_curriculum_start_weight}"
-            )
-        self._epoch = 0
         self._phase = "train"
 
     def set_phase(self, phase: str) -> None:
@@ -1552,19 +1536,6 @@ class ExamBagDataset(Dataset):
 
     def get_phase(self) -> str:
         return self._phase
-
-    def set_epoch(self, epoch: int) -> None:
-        self._epoch = int(max(0, epoch))
-
-    def _effective_gray_area_loss_weight(self) -> float:
-        target_weight = float(getattr(self.base_dataset, "gray_area_loss_weight", 1.0))
-        target_weight = min(1.0, max(0.0, target_weight))
-        if not self.uncertainty_curriculum or self._phase != "train":
-            return target_weight
-        progress = min(1.0, max(0.0, float(self._epoch) / float(self.uncertainty_curriculum_epochs)))
-        ramp = progress * progress
-        start = min(1.0, max(0.0, self.uncertainty_curriculum_start_weight))
-        return start + (target_weight - start) * ramp
 
     def __len__(self):
         return len(self.exam_ids)
@@ -1642,9 +1613,6 @@ class ExamBagDataset(Dataset):
         else:
             label_disagreement_entropy_value = 0.0
         label_disagreement_entropy_tensor = torch.tensor(label_disagreement_entropy_value, dtype=torch.float32)
-        gray_area_loss_weight = self._effective_gray_area_loss_weight()
-        combined_uncertainty = max(label_uncertainty_value, label_disagreement_entropy_value)
-        uncertainty_weight = 1.0 - combined_uncertainty * (1.0 - gray_area_loss_weight)
         timepoint_value = getattr(self.base_dataset, "timepoint_by_exam_id", {}).get(exam_id, np.nan)
         if pd.notna(timepoint_value) and math.isfinite(float(timepoint_value)):
             timepoint_tensor = torch.tensor(float(timepoint_value), dtype=torch.float32)
@@ -1678,10 +1646,9 @@ class ExamBagDataset(Dataset):
             "domain": torch.tensor(self.domain_label, dtype=torch.float32),
             "is_synthetic": torch.tensor(0.0, dtype=torch.float32),
             "sample_weight": torch.tensor(
-                self.sample_weight * classification_mask_value * uncertainty_weight,
+                self.sample_weight * classification_mask_value,
                 dtype=torch.float32,
             ),
-            "uncertainty_weight": torch.tensor(uncertainty_weight, dtype=torch.float32),
             "contrastive_patient": torch.tensor([self.get_exam_patient_code(exam_id)], dtype=torch.long),
             "contrastive_exam": torch.tensor([self.get_exam_code(exam_id)], dtype=torch.long),
         }
