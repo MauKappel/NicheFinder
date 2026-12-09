@@ -34,28 +34,21 @@ The training workflow expects:
 1. Ultrasound examination files in HDF5 (`.hdf5`) format. Files must contain
    the patient and examination-date metadata consumed by the dataset loader,
    along with the ultrasound image data.
-2. A clinical Excel workbook supplied with `--excel`. The loader reads the
-   `Complete_final` worksheet and expects the patient, operation-date, and
+2. A clinical Excel workbook supplied with `--excel`. The loader expects the patient, operation-date, and
    pre-/post-operation niche-depth columns used by the dataset code.
 3. Primary and healthy measurement CSVs. The primary table includes at least
-   `FilePath` and `Scale`; the healthy table includes `FilePath`. The healthy
-   CSV is read with a semicolon delimiter.
+   `FilePath` and `Scale`.
 
 **Important:** data discovery is currently tied to paths in
 `nichefinder/cli.py`. In particular, the measurement CSV locations, HDF5 search
 root, and source-to-storage path mapping are hard-coded for the original
-environment. Although `-d`/`--data_dir` is accepted, it currently does not
-control that discovery. Update those paths in the code for your environment
+environment. Update those paths in the code for your environment
 before running experiments, and ensure the workbook paths and measurement
 `FilePath` values resolve to the same HDF5 files.
 
-The clinical workbook and ultrasound data are not included in this repository.
-Use only data you are authorized to process, and do not commit clinical or
-patient-identifying data, derived exports, or experiment outputs.
-
 ## Run an experiment
 
-This example runs AGP-MIL with an EfficientNet instance encoder, depth
+This example runs AGPMIL with an EfficientNet instance encoder, depth
 regression supervision, threshold-based classification, fold-level class
 balancing, and a batch size of four:
 
@@ -76,12 +69,8 @@ By default, the CLI selects CUDA when available and
 otherwise uses CPU. Override this with `-f`/`--device`, for example
 `--device cpu`.
 
-The default class target is pre-/post-operation timepoint. The optional
-`--classify-by-depth-threshold` mode uses the configured depth threshold, in
-millimetres: post-operation exams are negative only when niche depth is finite
-and at or below the threshold. Exams with missing, non-numeric, non-finite, or
-above-threshold post-operation depth are excluded; pre-operation examinations
-are positive.
+The `--classify-by-depth-threshold` mode uses the configured depth threshold, in
+millimetres: post-operation exams are negative only when niche depth is below the threshold. Exams with missing, non-numeric, non-finite, or above-threshold post-operation depth are excluded; pre-operation examinations are positive.
 
 ### Common options
 
