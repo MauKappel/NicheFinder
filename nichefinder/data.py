@@ -378,7 +378,7 @@ class UltrasoundDataset(Dataset):
 
         def post_op_depth_threshold_label_mask_and_borderline(depth_value):
             depth_float = float(depth_value)
-            if not math.isfinite(depth_float) or depth_float > self.depth_classification_threshold:
+            if not math.isfinite(depth_float) or depth_float >= self.depth_classification_threshold:
                 return None
             return 0, 1.0, 1.0, False, 0.0, 0.0
 
